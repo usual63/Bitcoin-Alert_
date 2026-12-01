@@ -7,27 +7,23 @@
   "daily_open_price": 78268.5,
   "daily_open_oi": 0.0,
   "last_c_state": "False_False_False",
-  "last_c_level": 1,
+  "last_c_level": 0,
   "last_oi": 440101569.0,
   "is_initialized": true,
   "oi_history": [
     {
-      "ts": 1796001344.214961,
-      "oi": 716089261.0
-    },
-    {
-      "ts": 1796034592.759007,
-      "oi": 710440764.0
-    },
-    {
       "ts": 1796081819.813855,
       "oi": 869445960.0
+    },
+    {
+      "ts": 1796126871.860923,
+      "oi": 1001316717.0
     }
   ],
   "last_market_cache": {
-    "mvrv_ratio": 1.1266823662500598,
-    "sopr_proxy": 0.9654727390070268,
-    "fear_greed_index": 19,
-    "cb_price": 59624.545
+    "mvrv_ratio": 1.1263540218247103,
+    "sopr_proxy": 0.9761471806595562,
+    "fear_greed_index": 12,
+    "cb_price": 61214.095
   }
 }
