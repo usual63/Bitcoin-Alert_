@@ -1,7 +1,7 @@
 {
-  "last_daily_date": "2026-12-05",
+  "last_daily_date": "2026-12-06",
   "last_score": 0,
-  "last_scenario": "B",
+  "last_scenario": "A",
   "last_error_date": "2026-09-21",
   "last_dca_stage": "Hold & Wait",
   "daily_open_price": 78268.5,
@@ -11,10 +11,6 @@
   "last_oi": 440101569.0,
   "is_initialized": true,
   "oi_history": [
-    {
-      "ts": 1796404794.875366,
-      "oi": 928951856.0
-    },
     {
       "ts": 1796429187.169759,
       "oi": 866297784.0
@@ -26,12 +22,16 @@
     {
       "ts": 1796488266.239498,
       "oi": 890096232.0
+    },
+    {
+      "ts": 1796510799.244917,
+      "oi": 901535920.0
     }
   ],
   "last_market_cache": {
     "mvrv_ratio": 0.8676374694120608,
-    "sopr_proxy": 0.895572513866388,
+    "sopr_proxy": 0.9001917421033346,
     "fear_greed_index": 9,
-    "cb_price": 42371.16
+    "cb_price": 43350.425
   }
 }
