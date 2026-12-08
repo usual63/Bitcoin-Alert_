@@ -1,5 +1,5 @@
 {
-  "last_daily_date": "2026-12-07",
+  "last_daily_date": "2026-12-08",
   "last_score": 0,
   "last_scenario": "A",
   "last_error_date": "2026-09-21",
@@ -12,26 +12,18 @@
   "is_initialized": true,
   "oi_history": [
     {
-      "ts": 1796562730.294035,
-      "oi": 929662992.0
-    },
-    {
-      "ts": 1796592445.299807,
-      "oi": 956349912.0
-    },
-    {
-      "ts": 1796611744.153925,
-      "oi": 947790152.0
-    },
-    {
       "ts": 1796648592.702366,
       "oi": 904493437.0
+    },
+    {
+      "ts": 1796698441.717343,
+      "oi": 883322587.0
     }
   ],
   "last_market_cache": {
     "mvrv_ratio": 0.8951773060153326,
-    "sopr_proxy": 0.931129576404245,
-    "fear_greed_index": 6,
-    "cb_price": 46864.785
+    "sopr_proxy": 0.9345802641952259,
+    "fear_greed_index": 7,
+    "cb_price": 46882.435
   }
 }
