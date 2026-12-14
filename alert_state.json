@@ -12,18 +12,18 @@
   "is_initialized": true,
   "oi_history": [
     {
-      "ts": 1797148534.201382,
-      "oi": 853043135.0
-    },
-    {
       "ts": 1797205275.666226,
       "oi": 840297521.0
+    },
+    {
+      "ts": 1797256139.196336,
+      "oi": 822765139.0
     }
   ],
   "last_market_cache": {
-    "mvrv_ratio": 0.9339439797523627,
-    "sopr_proxy": 0.9554193745496974,
-    "fear_greed_index": 7,
-    "cb_price": 47710.515
+    "mvrv_ratio": 0.9372953385987094,
+    "sopr_proxy": 0.9537103954970327,
+    "fear_greed_index": 6,
+    "cb_price": 46941.715
   }
 }
