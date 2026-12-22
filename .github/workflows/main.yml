@@ -38,5 +38,6 @@ jobs:
           git config --global user.name "Quant-Bot"
           git config --global user.email "quant-bot@github.actions"
           git add alert_state.json
+          if [ -d data ]; then git add data; fi
           # 메모리 파일에 변화가 있을 때만 깃허브에 저장하여 다음 구동 시 기억을 유지합니다
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update bot memory state" && git push)
