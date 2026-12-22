@@ -108,7 +108,7 @@ def signal_events(scans):
             is_buy = int(cur["target"]) > int(prev["target"])
             events.append(("비중 확대" if is_buy else "비중 축소", 1 if is_buy else -1, day, price))
         if prev["scenario"] == "A" and cur["scenario"] == "B":
-            events.append(("급락 경보", -1, day, price))
+            events.append(("급락 경보(투매 금지)", 1, day, price))
         if int(prev["c_level"]) < 2 <= int(cur["c_level"]):
             events.append(("단기 반등(참고)", 1, day, price))
     return events
