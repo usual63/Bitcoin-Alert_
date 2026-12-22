@@ -1,4 +1,5 @@
 import os
+import csv
 import json
 import requests
 from datetime import datetime, timedelta
@@ -29,14 +30,21 @@ def send_telegram_message(text):
 # =========================================================================
 base_dir = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(base_dir, "alert_state.json")
+SCAN_LOG_FILE = os.path.join(base_dir, "data", "scans.csv")
+
+# 매매 규칙 (2013~2026년 일봉으로 검증). 값을 바꾸면 monthly_report.py의 RULE_DATE도 함께 갱신할 것
+TREND_DAYS = 120      # 추세 판정 이동평균 기간
+TREND_BAND = 0.03     # 이동평균 ±3%를 벗어나야 추세 전환 (잦은 매매 방지)
+MVRV_TRIM = 2.4       # 상승 추세라도 이 값 이상이면 절반만 보유
+MVRV_CHEAP = 1.0      # 하락 추세라도 이 값 미만이면 30%까지 분할 매수
 
 def load_state():
     default_state = {
         "is_initialized": False,
         "last_daily_date": None,
-        "last_score": 0,
         "last_scenario": "A",
-        "last_c_level": 0,
+        "trend": None,
+        "target": None,
         "oi_history": [],
         "last_error_date": None,
         "last_market_cache": {
@@ -137,6 +145,7 @@ def fetch_market_data(cache):
         'flash_crash_5m': False,
         'basis_ratio': 0.0,
         'liquidation': False,
+        'closes_1d': [],
         # 수집 성공 시 하나씩 제거되고, 남은 항목은 메시지에 미확인으로 표시
         'failed': {'mvrv', 'fgi', 'sopr', 'ma120', 'peg', 'flash', 'drop24h', 'premium', 'cvd'}
     }
@@ -271,6 +280,10 @@ def fetch_market_data(cache):
         if k1d_data:
             closes_1d = [float(c) for c in k1d_data.get('close', [])]
             vols_1d = [float(v) for v in k1d_data.get('vol', [])]
+            # 추세 판정은 마감된 일봉 종가만 사용 (진행 중인 마지막 봉 제외)
+            times_1d = k1d_data.get('time', [])
+            is_last_closed = bool(times_1d) and float(times_1d[-1]) + 86400 <= datetime.utcnow().timestamp()
+            market_data['closes_1d'] = closes_1d if is_last_closed else closes_1d[:-1]
             if len(closes_1d) >= 120:
                 ma120 = sum(closes_1d[-120:]) / 120.0
                 market_data['price_to_ma120_ratio'] = (market_data['price'] - ma120) / ma120
@@ -427,56 +440,86 @@ def analyze_strategy(market, oi_surge_24h):
 
 
 # =========================================================================
-# [5] 동적 텔레그램 메시지 생성 (중간 경고 표시 및 시나리오 간섭 해결)
+# [5] 매매 신호 (추세 + 온체인 가치)
 # =========================================================================
-def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_drop_ratio, oi_surge_24h, deriv_score, alert_mode="DAILY", c_triggered=False):
+def decide_trend(closes, prev_trend=None):
+    # 종가가 이동평균 +3% 위면 상승, -3% 아래면 하락, 그 사이는 직전 추세 유지
+    trend = prev_trend
+    ma = None
+    for end in range(TREND_DAYS, len(closes) + 1):
+        ma = sum(closes[end - TREND_DAYS:end]) / TREND_DAYS
+        if closes[end - 1] > ma * (1 + TREND_BAND):
+            trend = "UP"
+        elif closes[end - 1] < ma * (1 - TREND_BAND):
+            trend = "DOWN"
+    if trend is None and ma is not None:
+        trend = "UP" if closes[-1] > ma else "DOWN"
+    return trend, ma
+
+def decide_target(trend, mvrv):
+    # 비트코인에 배정한 금액 중 보유 비율(%)
+    if trend == "UP":
+        return 50 if mvrv >= MVRV_TRIM else 100
+    if trend == "DOWN":
+        return 30 if mvrv < MVRV_CHEAP else 0
+    return None
+
+
+# =========================================================================
+# [6] 텔레그램 메시지 생성 및 스캔 기록
+# =========================================================================
+TARGET_TITLES = {
+    100: "🟢 [매수·보유]",
+    50: "🟠 [절반 보유]",
+    30: "🟡 [분할 매수만]",
+    0: "🔴 [매도·현금]",
+    None: "⚪ [판정 보류]"
+}
+
+def get_action_text(target, prev_target):
+    if target is None:
+        return "일봉 데이터가 없어 판정할 수 없습니다. 기존 비중을 유지하십시오."
+    if prev_target is None:
+        text = f"보유 비중을 {target}%로 맞추십시오."
+    elif prev_target == target:
+        text = f"보유 비중 {target}%를 유지하십시오."
+    elif target > prev_target:
+        text = f"보유 비중을 {prev_target}%에서 {target}%로 늘리는 신호입니다."
+    else:
+        text = f"보유 비중을 {prev_target}%에서 {target}%로 줄이는 신호입니다."
+    if target == 30:
+        text += " 하락 추세이므로 30%를 넘기지 말고 여러 번 나눠 매수하십시오."
+    return text
+
+def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_drop_ratio, oi_surge_24h, signal, prev_target, alert_mode="DAILY"):
     failed = market['failed']
     no_data = "⚪ 수집 실패 (판정 제외)"
+    target = signal['target']
 
-    # 조건 A 세부 상태 텍스트 (중간 경고 🟠 단계 및 MA120 이격도 완벽 표기)
-    mvrv = market['mvrv_ratio']
-    if mvrv >= 3.0:
-        mvrv_stat = f"🔴 위험 (MVRV {mvrv:.2f})"
-    elif mvrv >= 2.4:
-        mvrv_stat = f"🟠 경고 (MVRV {mvrv:.2f})"
+    # 매매 신호
+    if signal['ma']:
+        close, ma = signal['close'], signal['ma']
+        icon = "🟢 상승" if signal['trend'] == "UP" else "🔴 하락"
+        trend_stat = f"{icon} (종가 ${close:,.0f}, {TREND_DAYS}일선 ${ma:,.0f} 대비 {(close / ma - 1) * 100:+.1f}%)"
+        if signal['trend'] == "UP":
+            next_line = f"일봉 종가가 ${ma * (1 - TREND_BAND):,.0f} 아래면 매도 전환"
+        else:
+            next_line = f"일봉 종가가 ${ma * (1 + TREND_BAND):,.0f} 위면 매수 전환"
     else:
-        mvrv_stat = f"🟢 안전 (MVRV {mvrv:.2f})"
+        trend_stat = "⚪ 일봉 수집 실패, 이전 판정 유지"
+        next_line = "일봉 수집 후 표시"
+
+    mvrv = market['mvrv_ratio']
+    if mvrv >= MVRV_TRIM:
+        mvrv_stat = f"🟠 고평가 (MVRV {mvrv:.2f})"
+    elif mvrv < MVRV_CHEAP:
+        mvrv_stat = f"🟢 저평가 (MVRV {mvrv:.2f})"
+    else:
+        mvrv_stat = f"⚪ 보통 (MVRV {mvrv:.2f})"
     if 'mvrv' in failed:
         mvrv_stat += " ※수집 실패, 이전 값"
 
-    fr = market['funding_rate_annual']
-    if deriv_score >= 20:
-        fr_stat = f"🔴 과열 (펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%)"
-    elif deriv_score >= 10:
-        fr_stat = f"🟠 경고 (펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%)"
-    else:
-        fr_stat = f"🟢 정상 (펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%)"
-
-    sopr = market['sopr']
-    gap_30d = (sopr - 1.0) * 300  # 30일 평균가 대비 이격률(%)로 환원
-    if sopr >= 1.05:
-        sopr_stat = f"🔴 과열 (30일 평균가 대비 {gap_30d:+.1f}%)"
-    elif sopr >= 1.02:
-        sopr_stat = f"🟠 주의 (30일 평균가 대비 {gap_30d:+.1f}%)"
-    else:
-        sopr_stat = f"🟢 안전 (30일 평균가 대비 {gap_30d:+.1f}%)"
-    if 'sopr' in failed:
-        sopr_stat += " ※수집 실패, 이전 값"
-
-    fgi = market['fear_greed_index']
-    ma_pct = market['price_to_ma120_ratio'] * 100
-    if fgi >= 80 or ma_pct > 30.0:
-        fgi_stat = f"🔴 과열 (FGI {fgi} / MA120 {ma_pct:+.1f}%)"
-    elif fgi >= 75 or ma_pct > 20.0:
-        fgi_stat = f"🟠 주의 (FGI {fgi} / MA120 {ma_pct:+.1f}%)"
-    else:
-        fgi_stat = f"🟢 보통 (FGI {fgi} / MA120 {ma_pct:+.1f}%)"
-    if 'fgi' in failed:
-        fgi_stat += " ※FGI 수집 실패, 이전 값"
-    if 'ma120' in failed:
-        fgi_stat += " ※MA120 수집 실패"
-
-    # 조건 B 세부 상태 텍스트
+    # 급락 감시
     peg = market['stablecoin_peg']
     peg_stat = f"🔴 위험 (디페깅 {peg:.4f})" if (peg < 0.985 or peg > 1.015) else f"🟢 안전 ({peg:.4f})"
     if oi_drop_ratio is None:
@@ -496,134 +539,93 @@ def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_dr
         drop_stat = no_data
     b_unknown = len(failed & {'peg', 'flash', 'drop24h'}) + (oi_drop_ratio is None)
     if scenario_type == 'B':
-        b_decision = "🔴 대피 (시스템 장악)"
+        b_decision = "🔴 급락 경보"
     elif b_unknown:
         b_decision = f"🟡 확인된 지표는 안전 (미확인 {b_unknown}개)"
     else:
-        b_decision = "🟢 안전 (조건 미달)"
+        b_decision = "🟢 안전"
 
-    # 조건 C 세부 상태 텍스트
-    cbp = market['coinbase_premium']
-    buy_ratio = market['buy_vol_ratio'] * 100
-    vwap_cross = (market['price'] > market['vwap_24h']) and market['was_below_vwap']
+    # 참고 지표
+    fr = market['funding_rate_annual']
+    fr_icon = "🔴" if deriv_score >= 20 else "🟠" if deriv_score >= 10 else "🟢"
+    gap_stat = f"{(market['sopr'] - 1.0) * 300:+.1f}%" + (" ※이전 값" if 'sopr' in failed else "")
+    fgi_stat = f"{market['fear_greed_index']}" + (" ※이전 값" if 'fgi' in failed else "")
+    cbp_stat = no_data if 'premium' in failed else f"{market['coinbase_premium']:+.3f}%"
+    cvd_stat = no_data if 'cvd' in failed else f"{market['buy_vol_ratio'] * 100:.1f}%"
 
-    cbp_stat = f"🟢 기관 유입 ({cbp:+.3f}%)" if cbp > 0.05 else f"⚪ 대기 ({cbp:+.3f}%)"
-    cvd_stat = f"🟢 순매수 리드 ({buy_ratio:.1f}%)" if market['buy_vol_ratio'] > 0.60 else f"⚪ 대기 ({buy_ratio:.1f}%)"
-    fr_c_stat = f"🟢 숏 과밀 ({fr:.1f}%)" if fr < -50.0 else f"⚪ 대기 ({fr:.1f}%)"
-    sweep_stat = "🟢 꼬리 방어" if market['is_sweep_candle'] else "⚪ 대기"
-    vwap_stat = "🟢 하단 돌파 회복" if vwap_cross else "⚪ 대기"
-    if 'premium' in failed:
-        cbp_stat = no_data
-    if 'cvd' in failed:
-        cvd_stat = no_data
-    if 'drop24h' in failed:
-        sweep_stat = vwap_stat = no_data
+    prefix = "🌅 <b>[오전 07:30 정규 브리핑]</b>\n" if alert_mode == "DAILY" else "⚡ <b>[신호 변경 알림]</b>\n"
+    crash_line = ""
+    if scenario_type == 'B':
+        crash_line = "\n🚨 <b>급락 경보</b>: 레버리지를 정리하고 신규 매수를 멈추십시오. 현물은 투매하지 말고 권장 비중을 따르십시오.\n"
+    target_text = "판정 보류" if target is None else f"{target}%"
+    if target is not None and prev_target is not None and prev_target != target:
+        target_text += f" (이전 {prev_target}%)"
 
-    if scenario_type == 'B' and not c_triggered:
-        c_decision = "➔ 판정: ⏸ 보류 (조건 B 대피 신호 우선)"
-    elif c_level == 0:
-        c_decision = "➔ 판정: ⚪ 대기 (특이사항 없음)"
-    elif c_level == 1:
-        c_decision = "➔ 판정: ⚪ 휩쏘 경계 (현물 주체 미확인)"
-    elif c_level == 2:
-        c_decision = "➔ 판정: 🟡 1차 분할 진입 (현물 매수 일부 확인)"
-    else:
-        c_decision = "➔ 판정: 🟢 강력 매수 스나이핑 (현물 매수 신호 모두 충족)"
+    return f"""{prefix}<b>{TARGET_TITLES[target]} 비트코인 매매 신호</b>
+{crash_line}
+📈 BTC ${market['price']:,.2f}
+🎯 <b>권장 보유 비중: {target_text}</b>
+- 추세: {trend_stat}
+- 가치: {mvrv_stat}
+➔ {get_action_text(target, prev_target)}
+➔ 다음 기준: {next_line}
 
-    cond_a_block = f"""══════════════════════
-<b>[조건 A: 온체인/파생/심리 복합 과열 현황]</b>
-<i>(💡 시장이 서서히 과열되며 파생 레버리지 거품이 끼고 있는지를 진단하는 중장기 관점의 사이클 고점 경보기)</i>
-- 온체인 MVRV(40): {mvrv_stat}
-- 파생 레버리지(30): {fr_stat}
-- 단기 과열(20): {sopr_stat}
-- 심리 및 이격도(10): {fgi_stat}"""
-
-    cond_b_block = f"""══════════════════════
-<b>[조건 B: 블랙스완 킬 스위치 현황]</b>
-<i>(💡 건강한 조정이 아닌 시스템 붕괴(연쇄 청산 등)로 인해 즉각 대피해야 할 폭락장 시작 신호)</i>
-- 뱅크런 방어: {peg_stat}
+══════════════════════
+<b>[급락 감시]</b>
+- 스테이블코인: {peg_stat}
 - 40분 연쇄 청산: {oi_drop_stat}
 - 5분 투매/베이시스: {flash_stat} / {basis_stat}
-- 24시간 롤링 낙폭: {drop_stat}
-➔ 판정: {b_decision}"""
+- 24시간 낙폭: {drop_stat}
+➔ 판정: {b_decision}
 
-    cond_c_block = f"""══════════════════════
-<b>[조건 C: 숏 스퀴즈 현물 구조대 현황]</b>
-<i>(💡 모두가 던지는 공포의 하락장 속에서 현물 세력이 바닥을 주워 담는 단기 V자 반등 딥바잉 스나이퍼)</i>
-- 코베 프리미엄 (Main): {cbp_stat}
-- 현물 CVD (Main): {cvd_stat}
-- 펀딩비 극음수 (Sub): {fr_c_stat}
-- 스윕 캔들 (Sub): {sweep_stat}
-- 24h VWAP 회복 (Sub): {vwap_stat}
-{c_decision}"""
+══════════════════════
+<b>[참고 지표 (매매 판단에 미사용)]</b>
+- 과열 점수: {score}점 / 100점
+- 파생: {fr_icon} 펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%
+- 30일 평균가 대비: {gap_stat}
+- 공포탐욕지수: {fgi_stat}
+- 코인베이스 프리미엄: {cbp_stat}
+- 현물 매수 비율: {cvd_stat}
+- 단기 반등 조건: 레벨 {c_level} / 3"""
 
-    prefix = "🌅 <b>[오전 07:30 정규 브리핑]</b>\n" if alert_mode == "DAILY" else "⚡ <b>[지표 변동 긴급 알림]</b>\n"
-
-    # 조건 C 매수 타점 상향으로 발동된 긴급 알림일 경우 (폭락장 바닥 스나이핑 시나리오 충돌 방지)
-    if alert_mode == "CHANGE" and c_triggered:
-        c_title = "🟢 [강력 매수 타점]" if c_level == 3 else "🟡 [1차 분할 진입]"
-        b_warn = "\n⚠️ <i>주의: 현재 조건 B(급락 경보)가 함께 활성화되어 있으므로 반드시 무레버리지 현물 분할로만 접근하십시오.</i>" if scenario_type == 'B' else ""
-        return f"""{prefix}<b>{c_title} 현물 구조대 스나이핑 포착</b>
-
-📈 타겟 자산: BTC (${btc_price:,.2f})
-🎯 스나이퍼 등급: 레벨 {c_level} 도달 (시장 과열 스코어: {score}점)
-
-{cond_a_block}
-
-{cond_b_block}
-
-{cond_c_block}
-
-💡 <b>시스템 판독 및 행동 지침</b>:
-하락 구간에서 현물 매수세 유입과 반등 시그널이 동시 포착되었습니다. 설정된 비중에 따라 분할 진입을 검토하십시오.{b_warn}"""
-
-    # 조건 B 블랙스완 킬 스위치 우선 시나리오
-    if scenario_type == 'B':
-        return f"""{prefix}<b>🚨 [시스템 마비] 비트코인 블랙스완 킬 스위치 발동</b>
-
-📉 타겟 자산: BTC (${btc_price:,.2f})
-⚠️ 킬 스위치 발동 (조건 A 점수 무시 및 강제 오버라이드)
-
-{cond_a_block}
-
-{cond_b_block}
-
-{cond_c_block}
-
-💡 <b>비상 행동 지침</b>:
-시장 미시구조의 붕괴 및 연쇄 청산이 감지되었습니다. 스코어와 무관하게 즉시 모든 레버리지 및 현물을 전량 매도하고 대피하십시오."""
-
-    # 조건 A 일반 시나리오
-    if score >= 80:
-        action_advice = "대중의 탐욕과 온체인 과열이 극에 달한 사이클 고점입니다. 즉시 모든 자산을 현금화하십시오."
-        header_title = "🚨 [전량 매도] 비트코인 하이브리드 위험도 분석"
-    elif score >= 50:
-        action_advice = "시장의 쏠림과 구조적 과열이 강합니다. 알트코인 전량 매도 및 비트코인 50% 분할 익절을 권장합니다."
-        header_title = "🔴 [강력 경고] 비트코인 하이브리드 위험도 분석"
-    elif score >= 30:
-        action_advice = "과열 징후가 포착되었습니다. 신규 진입을 중단하고 레버리지를 축소하십시오."
-        header_title = "🟠 [비중 축소] 비트코인 하이브리드 위험도 분석"
-    else:
-        action_advice = "온체인 및 기술적 지표 모두 과열되지 않은 안전 구간입니다. 기존 포지션을 유지하십시오."
-        header_title = "🟢 [안전 유지] 비트코인 하이브리드 위험도 분석"
-
-    return f"""{prefix}<b>{header_title}</b>
-
-📈 타겟 자산: BTC (${btc_price:,.2f})
-⚠️ 시장 과열 스코어: {score}점 / 100점
-
-{cond_a_block}
-
-{cond_b_block}
-
-{cond_c_block}
-
-💡 <b>시스템 판독 및 행동 지침</b>:
-{action_advice}"""
+def log_scan(now_utc, market, signal, score, scenario, c_level):
+    # 신호 성적 검증용 기록. 수집에 실패한 값은 기본값 대신 빈칸으로 남긴다
+    def val(key, name=None):
+        return "" if name in market['failed'] else market[key]
+    row = {
+        "utc": now_utc.strftime('%Y-%m-%d %H:%M:%S'),
+        "price": market['price'],
+        "close_1d": signal['close'] or "",
+        "ma": round(signal['ma'], 2) if signal['ma'] else "",
+        "trend": signal['trend'] or "",
+        "target": "" if signal['target'] is None else signal['target'],
+        "mvrv": val('mvrv_ratio', 'mvrv'),
+        "funding_annual": round(market['funding_rate_annual'], 3),
+        "oi": market['oi_current'] or "",
+        "premium": val('coinbase_premium', 'premium'),
+        "buy_ratio": val('buy_vol_ratio', 'cvd'),
+        "usdc_usdt": val('stablecoin_peg', 'peg'),
+        "fgi": val('fear_greed_index', 'fgi'),
+        "drop_24h": val('price_drop_24h', 'drop24h'),
+        "score": score,
+        "scenario": scenario,
+        "c_level": c_level,
+        "failed": "|".join(sorted(market['failed']))
+    }
+    try:
+        os.makedirs(os.path.dirname(SCAN_LOG_FILE), exist_ok=True)
+        is_new = not os.path.exists(SCAN_LOG_FILE)
+        with open(SCAN_LOG_FILE, "a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            if is_new:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as e:
+        print(f"스캔 기록 실패: {e}")
 
 
 # =========================================================================
-# [6] 메인 실행 함수 (스마트 알림 및 상태 동기화 무결성 보장)
+# [7] 메인 실행 함수 (스마트 알림 및 상태 동기화 무결성 보장)
 # =========================================================================
 def main():
     now_utc = datetime.utcnow()
@@ -664,37 +666,35 @@ def main():
 
     scenario, total_score, current_c_level, deriv_score = analyze_strategy(market_data, oi_surge_24h)
 
+    trend, ma = decide_trend(market_data['closes_1d'], state.get("trend"))
+    signal = {
+        "trend": trend,
+        "ma": ma,
+        "close": market_data['closes_1d'][-1] if ma else None,
+        "target": decide_target(trend, market_data['mvrv_ratio'])
+    }
+    log_scan(now_utc, market_data, signal, total_score, scenario, current_c_level)
+
     # 최초 실행 시 알림을 발송하지 않고 기준 상태만 기록
     if is_first_run:
         state["is_initialized"] = True
-        state["last_score"] = total_score
         state["last_scenario"] = scenario
-        state["last_c_level"] = current_c_level
         save_state(state)
         print("시스템 최초 실행: 초기 상태 기준점 저장 완료")
         return
 
     # ---------------------------------------------------------
-    # 스마트 알림 판정 로직 (상태 덮어쓰기 전에 비교 수행)
+    # 알림 판정: 권장 비중 변경 또는 급락 경보 신규 발동 (상태 덮어쓰기 전에 비교)
     # ---------------------------------------------------------
-    last_c = state.get("last_c_level", 0)
-    last_score = state.get("last_score", 0)
-    last_scenario = state.get("last_scenario", "A")
+    prev_target = state.get("target")
+    is_target_changed = signal["target"] is not None and signal["target"] != prev_target
+    is_blackswan_triggered = (state.get("last_scenario", "A") == 'A' and scenario == 'B')
 
-    def get_score_tier(s):
-        if s >= 80: return 3
-        elif s >= 50: return 2
-        elif s >= 30: return 1
-        return 0
-
-    current_tier = get_score_tier(total_score)
-    last_tier = get_score_tier(last_score)
-
-    is_score_upgraded = current_tier > last_tier
-    is_blackswan_triggered = (last_scenario == 'A' and scenario == 'B')
-    is_c_level_upgraded = (current_c_level > last_c) and (current_c_level >= 2)
-
-    is_smart_alert = (is_score_upgraded or is_blackswan_triggered or is_c_level_upgraded)
+    def build_message(alert_mode):
+        return get_strategy_message(
+            market_data, scenario, total_score, current_c_level, deriv_score,
+            oi_drop_ratio, oi_surge_24h, signal, prev_target, alert_mode
+        )
 
     current_minutes = current_kst.hour * 60 + current_kst.minute
     target_minutes = 7 * 60 + 30
@@ -702,39 +702,25 @@ def main():
 
     # 1. 오전 07:30 정규 브리핑 독립 실행 (전송 성공 시에만 일자 갱신)
     if is_daily_needed:
-        daily_msg = get_strategy_message(
-            scenario, btc_current_price, total_score, current_c_level,
-            market_data, oi_drop_ratio, oi_surge_24h, deriv_score,
-            alert_mode="DAILY", c_triggered=False
-        )
-        if send_telegram_message(daily_msg):
+        if send_telegram_message(build_message("DAILY")):
             state["last_daily_date"] = kst_date_str
             print("정규 브리핑 발송 완료")
 
-    # 2. 스마트 긴급 알림 독립 실행 (정규 브리핑과 동시 발생해도 누락되지 않음)
-    if is_smart_alert:
-        change_msg = get_strategy_message(
-            scenario, btc_current_price, total_score, current_c_level,
-            market_data, oi_drop_ratio, oi_surge_24h, deriv_score,
-            alert_mode="CHANGE", c_triggered=(is_c_level_upgraded and not is_blackswan_triggered)
-        )
-        if send_telegram_message(change_msg):
-            state["last_score"] = total_score
-            state["last_scenario"] = scenario
-            state["last_c_level"] = current_c_level
-            save_state(state)
-            print(f"스마트 알림 조건 충족 긴급 발송 완료 (스코어: {total_score}, 시나리오: {scenario}, C등급: {current_c_level})")
-        else:
-            print("긴급 알림 전송 실패: 다음 스캔 시 재시도를 위해 이전 상태 유지")
+    # 2. 신호 변경 알림 독립 실행 (정규 브리핑과 동시 발생해도 누락되지 않음)
+    if is_target_changed or is_blackswan_triggered:
+        if not send_telegram_message(build_message("CHANGE")):
+            print("신호 알림 전송 실패: 다음 스캔 시 재시도를 위해 이전 상태 유지")
             save_state(state)  # 정규 브리핑 발송일과 OI 기록은 보존
             return
+        print(f"신호 알림 발송 완료 (비중: {prev_target} -> {signal['target']}, 시나리오: {scenario})")
     else:
-        # 상향 돌파가 아닐 때는 현재 상태(하향 안정화 포함)를 정상 기록하고 침묵 유지
-        state["last_score"] = total_score
-        state["last_scenario"] = scenario
-        state["last_c_level"] = current_c_level
-        save_state(state)
-        print(f"특이 변동 없음 (스코어: {total_score}, 시나리오: {scenario}, C등급: {current_c_level}). 침묵 유지")
+        print(f"신호 변동 없음 (비중: {signal['target']}, 추세: {trend}, 시나리오: {scenario})")
+
+    state["last_scenario"] = scenario
+    if signal["target"] is not None:
+        state["trend"] = trend
+        state["target"] = signal["target"]
+    save_state(state)
 
 if __name__ == "__main__":
     main()
