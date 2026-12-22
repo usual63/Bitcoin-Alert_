@@ -34,7 +34,7 @@ def fetch_history():
 def simulate(closes, mvrvs, days, band):
     # 종가로 판정해 다음 날부터 적용한 일별 수익률 (판정 전 기간은 현금)
     returns = [0.0]
-    trend, weight = None, 0.0
+    trend, target, weight = None, None, 0.0
     window = sum(closes[:days])
     for i in range(1, len(closes)):
         daily = weight * (closes[i] / closes[i - 1] - 1)
@@ -46,7 +46,8 @@ def simulate(closes, mvrvs, days, band):
                 trend = "UP"
             elif closes[i] < ma * (1 - band):
                 trend = "DOWN"
-            new_weight = (decide_target(trend, mvrvs[i]) or 0) / 100
+            target = decide_target(trend, mvrvs[i], target)
+            new_weight = (target or 0) / 100
             daily -= abs(new_weight - weight) * FEE
             weight = new_weight
         returns.append(daily)
