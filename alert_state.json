@@ -1,5 +1,5 @@
 {
-  "last_daily_date": "2026-12-22",
+  "last_daily_date": "2026-12-23",
   "last_score": 0,
   "last_scenario": "A",
   "last_error_date": "2026-09-21",
@@ -48,13 +48,18 @@
       "ts": 1797974549.023821,
       "oi": 886334407.0,
       "price": 47447.5
+    },
+    {
+      "ts": 1797978689.430533,
+      "oi": 881782207.0,
+      "price": 48621.5
     }
   ],
   "last_market_cache": {
     "mvrv_ratio": 0.9051482923901033,
-    "sopr_proxy": 0.9806646038818687,
+    "sopr_proxy": 0.9884338979077004,
     "fear_greed_index": 12
   },
   "trend": "DOWN",
-  "target": 30
+  "target": 0
 }
