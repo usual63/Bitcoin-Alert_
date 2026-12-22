@@ -16,25 +16,25 @@ WARMUP = max(n for n, _ in CANDIDATES)   # 이동평균이 만들어지기 전�
 
 
 def fetch_history():
-    # 날짜별 종가. CoinMetrics 커뮤니티 API는 UTC 자정 종가를 제공
+    # 날짜별 (종가, MVRV). CoinMetrics 커뮤니티 API는 UTC 자정 종가를 제공
     url = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics"
-    params = {"assets": "btc", "metrics": "PriceUSD", "start_time": "2012-01-01", "frequency": "1d", "page_size": 10000}
+    params = {"assets": "btc", "metrics": "PriceUSD,CapMVRVCur", "start_time": "2012-01-01", "frequency": "1d", "page_size": 10000}
     history = {}
     while url:
         res = requests.get(url, params=params, timeout=60)
         res.raise_for_status()
         body = res.json()
         for row in body["data"]:
-            if row.get("PriceUSD"):
-                history[row["time"][:10]] = float(row["PriceUSD"])
+            if row.get("PriceUSD") and row.get("CapMVRVCur"):
+                history[row["time"][:10]] = (float(row["PriceUSD"]), float(row["CapMVRVCur"]))
         url, params = body.get("next_page_url"), None
     return history
 
 
-def simulate(closes, days, band):
+def simulate(closes, mvrvs, days, band):
     # 종가로 판정해 다음 날부터 적용한 일별 수익률 (판정 전 기간은 현금)
     returns = [0.0]
-    trend, weight = None, 0.0
+    trend, target, weight = None, None, 0.0
     window = sum(closes[:days])
     for i in range(1, len(closes)):
         daily = weight * (closes[i] / closes[i - 1] - 1)
@@ -46,7 +46,8 @@ def simulate(closes, days, band):
                 trend = "UP"
             elif closes[i] < ma * (1 - band):
                 trend = "DOWN"
-            new_weight = (decide_target(trend) or 0) / 100
+            target = decide_target(trend, mvrvs[i], target)
+            new_weight = (target or 0) / 100
             daily -= abs(new_weight - weight) * FEE
             weight = new_weight
         returns.append(daily)
@@ -90,7 +91,7 @@ def quality_lines(scans, history, today):
     for s, t in zip(recent, times):
         ref = history.get((t - timedelta(days=1)).strftime("%Y-%m-%d"))
         if s["close_1d"] and ref:
-            diffs.append(abs(float(s["close_1d"]) / ref - 1) * 100)
+            diffs.append(abs(float(s["close_1d"]) / ref[0] - 1) * 100)
     lines = [f"- 실행 {len(recent)}회, 최장 공백 {max(gaps, default=0):.1f}시간"]
     lines.append("- 수집 실패: " + (", ".join(f"{k} {v}회" for k, v in sorted(failures.items())) or "없음"))
     if diffs:
@@ -123,7 +124,7 @@ def scorecard_lines(events, history):
             for _, direction, day, price in group:
                 ref = history.get((datetime.strptime(day, "%Y-%m-%d") + timedelta(days=horizon)).strftime("%Y-%m-%d"))
                 if ref:
-                    moves.append(((ref / price - 1) * 100, direction))
+                    moves.append(((ref[0] / price - 1) * 100, direction))
             if moves:
                 average = sum(m for m, _ in moves) / len(moves)
                 hits = sum(m * d > 0 for m, d in moves)
@@ -132,16 +133,16 @@ def scorecard_lines(events, history):
     return lines or ["- 아직 기록된 신호 없음"]
 
 
-def proposal_line(dates, closes):
+def proposal_line(dates, closes, mvrvs):
     split = next((i for i, d in enumerate(dates) if d > RULE_DATE), len(dates))
     live_days = len(dates) - split
     if live_days < MIN_LIVE_DAYS:
         return f"- 실전 {live_days}일째: {MIN_LIVE_DAYS}일이 쌓인 뒤부터 변경을 제안합니다"
-    current = simulate(closes, TREND_DAYS, TREND_BAND)
+    current = simulate(closes, mvrvs, TREND_DAYS, TREND_BAND)
     base_past, base_live = summarize(current[WARMUP:split]), summarize(current[split:])
     best = None
     for days, band in CANDIDATES:
-        returns = simulate(closes, days, band)
+        returns = simulate(closes, mvrvs, days, band)
         past, live = summarize(returns[WARMUP:split]), summarize(returns[split:])
         # 과거와 실전 기간 모두에서 위험 대비 수익이 뚜렷하게 낫고 낙폭이 더 크지 않아야 제안
         if (past["sharpe"] > base_past["sharpe"] + 0.1 and live["sharpe"] > base_live["sharpe"] + 0.1
@@ -156,8 +157,9 @@ def proposal_line(dates, closes):
 
 def build_report(history, scans, today):
     dates = sorted(history)
-    closes = [history[d] for d in dates]
-    rule = simulate(closes, TREND_DAYS, TREND_BAND)
+    closes = [history[d][0] for d in dates]
+    mvrvs = [history[d][1] for d in dates]
+    rule = simulate(closes, mvrvs, TREND_DAYS, TREND_BAND)
     hold = [0.0] + [b / a - 1 for a, b in zip(closes, closes[1:])]
     split = next((i for i, d in enumerate(dates) if d > RULE_DATE), len(dates))
 
@@ -171,7 +173,7 @@ def build_report(history, scans, today):
     lines += ["", "<b>규칙 성과</b>", compare("최근 30일", -30), compare("최근 1년", -365)]
     if split < len(dates):
         lines.append(compare(f"규칙 확정({RULE_DATE}) 이후", split))
-    lines += ["", "<b>규칙 개선 제안</b>", proposal_line(dates, closes)]
+    lines += ["", "<b>규칙 개선 제안</b>", proposal_line(dates, closes, mvrvs)]
     return "\n".join(lines)
 
 

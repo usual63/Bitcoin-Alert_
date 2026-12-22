@@ -35,8 +35,9 @@ SCAN_LOG_FILE = os.path.join(base_dir, "data", "scans.csv")
 # 매매 규칙 (2013~2026년 일봉으로 검증). 값을 바꾸면 monthly_report.py의 RULE_DATE도 함께 갱신할 것
 TREND_DAYS = 120      # 추세 판정 이동평균 기간
 TREND_BAND = 0.03     # 이동평균 ±3%를 벗어나야 추세 전환 (잦은 매매 방지)
-MVRV_HIGH = 2.4       # MVRV는 고평가·저평가 표시에만 사용. 고평가 축소와 저평가 분할 매수 규칙은
-MVRV_LOW = 1.0        # 다른 코인 15개에서 무작위 시점보다 낫다는 근거가 부족해 제외
+MVRV_HIGH = 2.4       # 이 값 이상이면 고평가로 표시만 함 (비중 축소 규칙은 다른 코인 15개에서 재현되지 않아 제외)
+MVRV_CHEAP = 1.0      # 하락 추세라도 이 값 미만이면 30%까지 분할 매수
+MVRV_CHEAP_EXIT = 1.1 # 30% 보유 중에는 이 값 이상이 되어야 0%로 축소 (기준 근처의 잦은 매매 방지)
 
 def load_state():
     default_state = {
@@ -440,7 +441,7 @@ def analyze_strategy(market, oi_surge_24h):
 
 
 # =========================================================================
-# [5] 매매 신호 (추세)
+# [5] 매매 신호 (추세 + 온체인 가치)
 # =========================================================================
 def decide_trend(closes, prev_trend=None):
     # 종가가 이동평균 +3% 위면 상승, -3% 아래면 하락, 그 사이는 직전 추세 유지
@@ -456,12 +457,12 @@ def decide_trend(closes, prev_trend=None):
         trend = "UP" if closes[-1] > ma else "DOWN"
     return trend, ma
 
-def decide_target(trend):
+def decide_target(trend, mvrv, prev_target):
     # 비트코인에 배정한 금액 중 보유 비율(%)
     if trend == "UP":
         return 100
     if trend == "DOWN":
-        return 0
+        return 30 if mvrv < (MVRV_CHEAP_EXIT if prev_target == 30 else MVRV_CHEAP) else 0
     return None
 
 
@@ -470,6 +471,7 @@ def decide_target(trend):
 # =========================================================================
 TARGET_TITLES = {
     100: "🟢 [매수·보유]",
+    30: "🟡 [분할 매수만]",
     0: "🔴 [매도·현금]",
     None: "⚪ [판정 보류]"
 }
@@ -485,6 +487,8 @@ def get_action_text(target, prev_target):
         text = f"보유 비중을 {prev_target}%에서 {target}%로 늘리는 신호입니다."
     else:
         text = f"보유 비중을 {prev_target}%에서 {target}%로 줄이는 신호입니다."
+    if target == 30:
+        text += " 하락 추세이므로 30%를 넘기지 말고 여러 번 나눠 매수하십시오."
     return text
 
 def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_drop_ratio, oi_surge_24h, signal, prev_target, alert_mode="DAILY"):
@@ -504,11 +508,15 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
     else:
         trend_stat = "⚪ 일봉 수집 실패, 이전 판정 유지"
         next_line = "일봉 수집 후 표시"
+    mvrv_next = {
+        30: f", MVRV {MVRV_CHEAP_EXIT:.2f} 이상이면 0%로 축소",
+        0: f", MVRV {MVRV_CHEAP:.2f} 미만이면 30%까지 분할 매수"
+    }.get(target, "")
 
     mvrv = market['mvrv_ratio']
     if mvrv >= MVRV_HIGH:
         mvrv_stat = f"🟠 고평가 (MVRV {mvrv:.2f})"
-    elif mvrv < MVRV_LOW:
+    elif mvrv < MVRV_CHEAP:
         mvrv_stat = f"🟢 저평가 (MVRV {mvrv:.2f})"
     else:
         mvrv_stat = f"⚪ 보통 (MVRV {mvrv:.2f})"
@@ -562,8 +570,9 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
 📈 BTC ${market['price']:,.2f}
 🎯 <b>권장 보유 비중: {target_text}</b>
 - 추세: {trend_stat}
+- 가치: {mvrv_stat}
 ➔ {get_action_text(target, prev_target)}
-➔ 다음 기준: {next_line}
+➔ 다음 기준: {next_line}{mvrv_next}
 
 ══════════════════════
 <b>[급락 감시]</b>
@@ -576,7 +585,6 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
 ══════════════════════
 <b>[참고 지표 (예측력 확인 안 됨, 매매에 쓰지 마십시오)]</b>
 - 과열 점수: {score}점 / 100점
-- 가치: {mvrv_stat}
 - 파생: {fr_icon} 펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%
 - 30일 평균가 대비: {gap_stat}
 - 공포탐욕지수: {fgi_stat}
@@ -667,7 +675,7 @@ def main():
         "trend": trend,
         "ma": ma,
         "close": market_data['closes_1d'][-1] if ma else None,
-        "target": decide_target(trend)
+        "target": decide_target(trend, market_data['mvrv_ratio'], state.get("target"))
     }
     log_scan(now_utc, market_data, signal, total_score, scenario, current_c_level)
 
