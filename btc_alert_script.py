@@ -42,8 +42,7 @@ def load_state():
         "last_market_cache": {
             "mvrv_ratio": 1.5,
             "sopr_proxy": 1.0,
-            "fear_greed_index": 50,
-            "cb_price": 0.0
+            "fear_greed_index": 50
         }
     }
     if os.path.exists(STATE_FILE):
@@ -70,6 +69,17 @@ def save_state(state):
 # =========================================================================
 # [2] 실시간 API 데이터 수집 모듈 (현물/선물 분리 및 폴백 캐싱)
 # =========================================================================
+def get_json(url, headers=None, timeout=10):
+    # 실패 시 None 반환 (API 하나의 장애가 나머지 지표 수집을 막지 않도록 개별 처리)
+    try:
+        res = requests.get(url, headers=headers, timeout=timeout)
+        if res.status_code == 200:
+            return res.json()
+        print(f"API 응답 오류({res.status_code}): {url}")
+    except Exception as e:
+        print(f"API 수집 실패: {url} ({e})")
+    return None
+
 def fetch_coinmetrics_mvrv(fallback_val):
     try:
         now = datetime.utcnow()
@@ -95,21 +105,21 @@ def fetch_fear_and_greed_index(fallback_val):
         print(f"FGI 수집 지연(캐시 사용): {e}")
     return fallback_val
 
-def fetch_coinbase_price(fallback_val):
+def fetch_coinbase_price(pair):
+    # 과거 시세로 대체하면 가짜 프리미엄이 생기므로 실패 시 0.0 반환
     try:
-        res = requests.get("https://api.coinbase.com/v2/prices/BTC-USD/spot", timeout=5)
+        res = requests.get(f"https://api.coinbase.com/v2/prices/{pair}/spot", timeout=5)
         if res.status_code == 200:
             return float(res.json()['data']['amount'])
     except Exception as e:
-        print(f"코인베이스 시세 수집 지연(캐시 사용): {e}")
-    return fallback_val
+        print(f"코인베이스 {pair} 시세 수집 실패: {e}")
+    return 0.0
 
 def fetch_market_data(cache):
     market_data = {
         'price': 0.0,
         'spot_price': 0.0,
         'index_price': 0.0,
-        'cb_price': 0.0,
         'funding_rate_annual': 0.0,
         'oi_current': 0.0,
         'vwap_24h': 0.0,
@@ -125,22 +135,31 @@ def fetch_market_data(cache):
         'price_drop_24h': 0.0,
         'drawdown_24h_high': 0.0,
         'flash_crash_5m': False,
-        'basis_ratio': 0.0
+        'basis_ratio': 0.0,
+        'liquidation': False,
+        # 수집 성공 시 하나씩 제거되고, 남은 항목은 메시지에 미확인으로 표시
+        'failed': {'mvrv', 'fgi', 'sopr', 'ma120', 'peg', 'flash', 'drop24h', 'premium', 'cvd'}
     }
+    failed = market_data['failed']
     headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'}
 
     try:
         # 1. 외부 매크로 지표 수집 (실패 시 직전 캐시 유지)
-        market_data['fear_greed_index'] = fetch_fear_and_greed_index(market_data['fear_greed_index'])
-        market_data['mvrv_ratio'] = fetch_coinmetrics_mvrv(market_data['mvrv_ratio'])
-        cb_price = fetch_coinbase_price(cache.get('cb_price', 0.0))
-        market_data['cb_price'] = cb_price
+        fgi = fetch_fear_and_greed_index(None)
+        if fgi is not None:
+            market_data['fear_greed_index'] = fgi
+            failed.discard('fgi')
+        mvrv = fetch_coinmetrics_mvrv(None)
+        if mvrv is not None:
+            market_data['mvrv_ratio'] = mvrv
+            failed.discard('mvrv')
+        cb_price = fetch_coinbase_price("BTC-USD")
+        usdt_usd = fetch_coinbase_price("USDT-USD")
 
         # 2. MEXC 선물 티커 수집 (선물가, 인덱스가, 펀딩비, 미결제약정)
         ticker_url = "https://contract.mexc.com/api/v1/contract/ticker?symbol=BTC_USDT"
-        res_ticker = requests.get(ticker_url, headers=headers, timeout=10)
-        if res_ticker.status_code == 200:
-            ticker_data = res_ticker.json().get('data', {})
+        ticker_data = (get_json(ticker_url, headers) or {}).get('data')
+        if ticker_data:
             market_data['price'] = float(ticker_data.get('lastPrice', 0))
             market_data['index_price'] = float(ticker_data.get('indexPrice', market_data['price']))
             market_data['funding_rate_annual'] = float(ticker_data.get('fundingRate', 0)) * 3 * 365 * 100
@@ -148,23 +167,25 @@ def fetch_market_data(cache):
 
         # 3. MEXC 현물 가격 수집 (코인베이스 프리미엄 현물 대 현물 비교용)
         spot_url = "https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT"
-        spot_res = requests.get(spot_url, headers=headers, timeout=5)
-        if spot_res.status_code == 200:
-            market_data['spot_price'] = float(spot_res.json().get('price', market_data['price']))
+        spot_json = get_json(spot_url, headers, 5)
+        if spot_json:
+            market_data['spot_price'] = float(spot_json.get('price', market_data['price']))
         else:
             market_data['spot_price'] = market_data['index_price'] or market_data['price']
 
         # 코인베이스 프리미엄(현물 vs 현물) 및 선물 베이시스(선물 vs 인덱스) 분리 산출
-        if cb_price > 0 and market_data['spot_price'] > 0:
-            market_data['coinbase_premium'] = ((cb_price - market_data['spot_price']) / market_data['spot_price']) * 100
+        # USDT 할인/할증이 프리미엄으로 잡히지 않도록 MEXC 현물가를 달러로 환산해 비교
+        spot_usd = market_data['spot_price'] * usdt_usd
+        if cb_price > 0 and spot_usd > 0:
+            market_data['coinbase_premium'] = ((cb_price - spot_usd) / spot_usd) * 100
+            failed.discard('premium')
         if market_data['index_price'] > 0 and market_data['price'] > 0:
             market_data['basis_ratio'] = ((market_data['price'] - market_data['index_price']) / market_data['index_price']) * 100
 
         # 4. 5분봉 쾌속 센서 (직전 마감 캔들 -2, 현재 캔들 -1, 2개 합산 낙폭 모두 검증)
         k5_url = "https://contract.mexc.com/api/v1/contract/kline/BTC_USDT?interval=Min5&limit=3"
-        k5_res = requests.get(k5_url, headers=headers, timeout=5)
-        if k5_res.status_code == 200:
-            k5_data = k5_res.json().get('data', {})
+        k5_data = (get_json(k5_url, headers, 5) or {}).get('data')
+        if k5_data:
             opens_5m = [float(x) for x in k5_data.get('open', [])]
             closes_5m = [float(x) for x in k5_data.get('close', [])]
             lows_5m = [float(x) for x in k5_data.get('low', [])]
@@ -174,12 +195,12 @@ def fetch_market_data(cache):
                 drop_two = (lows_5m[-1] - opens_5m[-2]) / opens_5m[-2] if opens_5m[-2] > 0 else 0
                 if min(drop_curr, drop_prev, drop_two) <= -0.03:
                     market_data['flash_crash_5m'] = True
+                failed.discard('flash')
 
         # 5. 선물 15분봉 (롤링 24시간 VWAP, 24시간 낙폭, 윗꼬리 필터 적용 스윕 캔들)
         klines_15m_url = "https://contract.mexc.com/api/v1/contract/kline/BTC_USDT?interval=Min15&limit=100"
-        k15_res = requests.get(klines_15m_url, headers=headers, timeout=10)
-        if k15_res.status_code == 200:
-            k15_data = k15_res.json().get('data', {})
+        k15_data = (get_json(klines_15m_url, headers) or {}).get('data')
+        if k15_data:
             closes = [float(x) for x in k15_data.get('close', [])]
             opens = [float(x) for x in k15_data.get('open', [])]
             highs = [float(x) for x in k15_data.get('high', [])]
@@ -211,6 +232,7 @@ def fetch_market_data(cache):
                 drop_from_24h_high = ((market_data['price'] - high_24h) / high_24h) * 100 if high_24h > 0 else 0.0
                 market_data['price_drop_24h'] = min(drop_from_24h_open, drop_from_24h_high)
                 market_data['drawdown_24h_high'] = drop_from_24h_high
+                failed.discard('drop24h')
 
                 # 직전 마감 캔들(-2) 스윕 판정 (아랫꼬리가 몸통 및 윗꼬리의 2배 초과)
                 c_open, c_close, c_high, c_low = opens[-2], closes[-2], highs[-2], lows[-2]
@@ -223,37 +245,36 @@ def fetch_market_data(cache):
         # 6. 현물(Spot) CVD 산출 (현물 체결 및 마감 캔들 기반 매수 우위 비율)
         spot_cvd_calculated = False
         spot_trades_url = "https://api.mexc.com/api/v3/aggTrades?symbol=BTCUSDT&limit=1000"
-        st_res = requests.get(spot_trades_url, headers=headers, timeout=5)
-        if st_res.status_code == 200:
-            trades = st_res.json()
-            if isinstance(trades, list) and len(trades) > 0:
-                taker_buy_vol = sum(float(t['q']) for t in trades if not t.get('m', True))
-                total_spot_vol = sum(float(t['q']) for t in trades)
-                if total_spot_vol > 0:
-                    market_data['buy_vol_ratio'] = taker_buy_vol / total_spot_vol
-                    spot_cvd_calculated = True
+        trades = get_json(spot_trades_url, headers, 5)
+        if isinstance(trades, list) and len(trades) > 0:
+            taker_buy_vol = sum(float(t['q']) for t in trades if not t.get('m', True))
+            total_spot_vol = sum(float(t['q']) for t in trades)
+            if total_spot_vol > 0:
+                market_data['buy_vol_ratio'] = taker_buy_vol / total_spot_vol
+                spot_cvd_calculated = True
+                failed.discard('cvd')
 
         if not spot_cvd_calculated:
             spot_k15_url = "https://api.mexc.com/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=7"
-            sk_res = requests.get(spot_k15_url, headers=headers, timeout=5)
-            if sk_res.status_code == 200:
-                sk_data = sk_res.json()
-                if isinstance(sk_data, list) and len(sk_data) >= 6:
-                    closed_spot = sk_data[-6:-1]  # 미완성 현재 캔들(-1) 제외
-                    buy_v = sum(float(k[5]) for k in closed_spot if float(k[4]) > float(k[1]))
-                    tot_v = sum(float(k[5]) for k in closed_spot)
-                    market_data['buy_vol_ratio'] = (buy_v / tot_v) if tot_v > 0 else 0.5
+            sk_data = get_json(spot_k15_url, headers, 5)
+            if isinstance(sk_data, list) and len(sk_data) >= 6:
+                closed_spot = sk_data[-6:-1]  # 미완성 현재 캔들(-1) 제외
+                buy_v = sum(float(k[5]) for k in closed_spot if float(k[4]) > float(k[1]))
+                tot_v = sum(float(k[5]) for k in closed_spot)
+                if tot_v > 0:
+                    market_data['buy_vol_ratio'] = buy_v / tot_v
+                    failed.discard('cvd')
 
         # 7. 1일봉 로직 (MA120 이격도 및 단기 홀더 실현 단가 STH-RP 기반 SOPR 프록시 산출)
         klines_1d_url = "https://contract.mexc.com/api/v1/contract/kline/BTC_USDT?interval=Day1&limit=150"
-        k1d_res = requests.get(klines_1d_url, headers=headers, timeout=10)
-        if k1d_res.status_code == 200:
-            k1d_data = k1d_res.json().get('data', {})
+        k1d_data = (get_json(klines_1d_url, headers) or {}).get('data')
+        if k1d_data:
             closes_1d = [float(c) for c in k1d_data.get('close', [])]
             vols_1d = [float(v) for v in k1d_data.get('vol', [])]
             if len(closes_1d) >= 120:
                 ma120 = sum(closes_1d[-120:]) / 120.0
                 market_data['price_to_ma120_ratio'] = (market_data['price'] - ma120) / ma120
+                failed.discard('ma120')
 
             # 최근 30일 거래량 가중 평균 매입단가(STH Realized Price Proxy) 대비 수익 실현 비율 산출
             if len(closes_1d) >= 31 and len(vols_1d) >= 31:
@@ -262,12 +283,14 @@ def fetch_market_data(cache):
                     raw_ratio = market_data['price'] / sth_vwap
                     # 단기 홀더 평균 수익률 +15% 이상을 SOPR 1.05, +6% 이상을 1.02 스케일로 정규화
                     market_data['sopr'] = 1.0 + ((raw_ratio - 1.0) / 3.0)
+                    failed.discard('sopr')
 
         # 8. 스테이블코인 페깅 수집 (USDC/USDT 양방향 감시용)
         peg_url = "https://api.mexc.com/api/v3/ticker/price?symbol=USDCUSDT"
-        peg_res = requests.get(peg_url, headers=headers, timeout=10)
-        if peg_res.status_code == 200:
-            market_data['stablecoin_peg'] = float(peg_res.json().get('price', 1.0))
+        peg_json = get_json(peg_url, headers)
+        if peg_json and peg_json.get('price'):
+            market_data['stablecoin_peg'] = float(peg_json['price'])
+            failed.discard('peg')
 
     except Exception as e:
         print(f"시장 데이터 수집 에러: {e}")
@@ -278,21 +301,25 @@ def fetch_market_data(cache):
 # =========================================================================
 # [3] 미결제약정(OI) 타임스탬프 히스토리 관리 모듈
 # =========================================================================
-def analyze_oi_history(oi_history, current_oi, now_ts):
+OI_WINDOW_SEC = 2400  # 비교 허용 간격 40분 (30분 스캔 주기 + 지연 여유)
+
+def analyze_oi_history(oi_history, current_oi, current_price, now_ts):
     # 최근 24시간(86400초) 이내 기록만 유지
     valid_history = [item for item in oi_history if (now_ts - item.get("ts", 0)) <= 86400 and item.get("oi", 0) > 0]
 
-    oi_drop_15m = 0.0
+    oi_drop = None  # 40분 이내 기록이 없으면 측정 불가(None)
+    is_liquidation = False
     oi_surge_24h = 0.0
 
     if current_oi > 0 and valid_history:
-        # 최근 15분~20분(1200초) 이내의 최고 OI 대비 감소율 계산 (연쇄 청산 감지)
-        recent_15m_ois = [item["oi"] for item in valid_history if (now_ts - item["ts"]) <= 1200]
-        if not recent_15m_ois:
-            recent_15m_ois = [valid_history[-1]["oi"]]
-        ref_oi_15m = max(recent_15m_ois)
-        if ref_oi_15m > 0:
-            oi_drop_15m = ((ref_oi_15m - current_oi) / ref_oi_15m) * 100
+        # 최근 40분 이내의 최고 OI 대비 감소율 계산 (연쇄 청산 감지)
+        recent = [item for item in valid_history if (now_ts - item["ts"]) <= OI_WINDOW_SEC and item.get("price", 0) > 0]
+        if recent:
+            ref = max(recent, key=lambda item: item["oi"])
+            oi_drop = ((ref["oi"] - current_oi) / ref["oi"]) * 100
+            price_change = ((current_price - ref["price"]) / ref["price"]) * 100
+            # 가격이 함께 내려야 롱 청산으로 판정 (숏 청산, 만기, 거래소 집계 변경 제외)
+            is_liquidation = oi_drop >= 5.0 and price_change <= -1.0
 
         # 최근 24시간 평균 OI 대비 증가율 계산 (조건 A 파생 레버리지 과열 감지)
         avg_oi_24h = sum(item["oi"] for item in valid_history) / len(valid_history)
@@ -300,17 +327,17 @@ def analyze_oi_history(oi_history, current_oi, now_ts):
             oi_surge_24h = ((current_oi - avg_oi_24h) / avg_oi_24h) * 100
 
     if current_oi > 0:
-        valid_history.append({"ts": now_ts, "oi": current_oi})
+        valid_history.append({"ts": now_ts, "oi": current_oi, "price": current_price})
         # 파일 용량 최적화를 위해 최근 300개 포인트만 유지
         valid_history = valid_history[-300:]
 
-    return valid_history, oi_drop_15m, oi_surge_24h
+    return valid_history, oi_drop, is_liquidation, oi_surge_24h
 
 
 # =========================================================================
 # [4] 하이브리드 전략 엔진 (V4 무결성 가중치 및 논리 회로)
 # =========================================================================
-def analyze_strategy(market, oi_drop_ratio, oi_surge_24h):
+def analyze_strategy(market, oi_surge_24h):
     score = 0
 
     # [조건 A] 1. 온체인 절대 가치 평가 (최대 40점)
@@ -332,7 +359,7 @@ def analyze_strategy(market, oi_drop_ratio, oi_surge_24h):
         deriv_score += 5
     score += deriv_score
 
-    # [조건 A] 3. 고래 엑시트 / 단기 홀더 과열 (최대 20점)
+    # [조건 A] 3. 단기 과열 - 30일 거래량 가중 평균가 대비 이격 (최대 20점)
     if market['sopr'] >= 1.05:
         score += 20
     elif market['sopr'] >= 1.02:
@@ -353,7 +380,7 @@ def analyze_strategy(market, oi_drop_ratio, oi_surge_24h):
     is_blackswan = False
     if market['stablecoin_peg'] < 0.985 or market['stablecoin_peg'] > 1.015:
         is_blackswan = True
-    if oi_drop_ratio >= 5.0:
+    if market['liquidation']:
         is_blackswan = True
     if market['flash_crash_5m']:
         is_blackswan = True
@@ -363,12 +390,11 @@ def analyze_strategy(market, oi_drop_ratio, oi_surge_24h):
         is_blackswan = True
 
     # [조건 C] 숏 스퀴즈 현물 구조대 (조정/하락 전제 조건 및 메인/서브 키 교차 검증)
-    # 평상시 단순 강세장 오작동 방지를 위해 24시간 고점 대비 조정이거나 파생 숏/스윕 징후가 있을 때만 스나이퍼 활성화
+    # 평상시 단순 강세장 오작동 방지를 위해 24시간 고점 대비 조정이거나 펀딩비가 음수일 때만 스나이퍼 활성화
+    # (서브 키인 스윕/VWAP을 전제 조건에 넣으면 필터가 항상 통과되므로 제외)
     is_dip_context = (
         market['drawdown_24h_high'] <= -1.5
         or market['funding_rate_annual'] < 0.0
-        or market['is_sweep_candle']
-        or market['was_below_vwap']
     )
 
     main_keys = 0
@@ -404,6 +430,9 @@ def analyze_strategy(market, oi_drop_ratio, oi_surge_24h):
 # [5] 동적 텔레그램 메시지 생성 (중간 경고 표시 및 시나리오 간섭 해결)
 # =========================================================================
 def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_drop_ratio, oi_surge_24h, deriv_score, alert_mode="DAILY", c_triggered=False):
+    failed = market['failed']
+    no_data = "⚪ 수집 실패 (판정 제외)"
+
     # 조건 A 세부 상태 텍스트 (중간 경고 🟠 단계 및 MA120 이격도 완벽 표기)
     mvrv = market['mvrv_ratio']
     if mvrv >= 3.0:
@@ -412,6 +441,8 @@ def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_dr
         mvrv_stat = f"🟠 경고 (MVRV {mvrv:.2f})"
     else:
         mvrv_stat = f"🟢 안전 (MVRV {mvrv:.2f})"
+    if 'mvrv' in failed:
+        mvrv_stat += " ※수집 실패, 이전 값"
 
     fr = market['funding_rate_annual']
     if deriv_score >= 20:
@@ -422,12 +453,15 @@ def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_dr
         fr_stat = f"🟢 정상 (펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%)"
 
     sopr = market['sopr']
+    gap_30d = (sopr - 1.0) * 300  # 30일 평균가 대비 이격률(%)로 환원
     if sopr >= 1.05:
-        sopr_stat = f"🔴 이탈 (지표 {sopr:.2f})"
+        sopr_stat = f"🔴 과열 (30일 평균가 대비 {gap_30d:+.1f}%)"
     elif sopr >= 1.02:
-        sopr_stat = f"🟠 주의 (지표 {sopr:.2f})"
+        sopr_stat = f"🟠 주의 (30일 평균가 대비 {gap_30d:+.1f}%)"
     else:
-        sopr_stat = f"🟢 안전 (지표 {sopr:.2f})"
+        sopr_stat = f"🟢 안전 (30일 평균가 대비 {gap_30d:+.1f}%)"
+    if 'sopr' in failed:
+        sopr_stat += " ※수집 실패, 이전 값"
 
     fgi = market['fear_greed_index']
     ma_pct = market['price_to_ma120_ratio'] * 100
@@ -437,14 +471,36 @@ def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_dr
         fgi_stat = f"🟠 주의 (FGI {fgi} / MA120 {ma_pct:+.1f}%)"
     else:
         fgi_stat = f"🟢 보통 (FGI {fgi} / MA120 {ma_pct:+.1f}%)"
+    if 'fgi' in failed:
+        fgi_stat += " ※FGI 수집 실패, 이전 값"
+    if 'ma120' in failed:
+        fgi_stat += " ※MA120 수집 실패"
 
     # 조건 B 세부 상태 텍스트
     peg = market['stablecoin_peg']
     peg_stat = f"🔴 위험 (디페깅 {peg:.4f})" if (peg < 0.985 or peg > 1.015) else f"🟢 안전 ({peg:.4f})"
-    oi_drop_stat = f"🔴 위험 (-{oi_drop_ratio:.1f}% 증발)" if oi_drop_ratio >= 5.0 else f"🟢 방어 ({oi_drop_ratio:+.1f}%)"
+    if oi_drop_ratio is None:
+        oi_drop_stat = "⚪ 측정 불가 (40분 내 기록 없음)"
+    elif market['liquidation']:
+        oi_drop_stat = f"🔴 위험 (-{oi_drop_ratio:.1f}% 증발, 가격 동반 하락)"
+    else:
+        oi_drop_stat = f"🟢 방어 ({-oi_drop_ratio:+.1f}%)"
     flash_stat = "🔴 위험 (투매 발생)" if market['flash_crash_5m'] else "🟢 안전"
     basis_stat = f"🔴 위험 ({market['basis_ratio']:.2f}%)" if market['basis_ratio'] < -5.0 else f"🟢 안전 ({market['basis_ratio']:+.2f}%)"
     drop_stat = f"🔴 위험 ({market['price_drop_24h']:.1f}%)" if market['price_drop_24h'] <= -10.0 else f"🟢 안전 ({market['price_drop_24h']:+.1f}%)"
+    if 'peg' in failed:
+        peg_stat = no_data
+    if 'flash' in failed:
+        flash_stat = no_data
+    if 'drop24h' in failed:
+        drop_stat = no_data
+    b_unknown = len(failed & {'peg', 'flash', 'drop24h'}) + (oi_drop_ratio is None)
+    if scenario_type == 'B':
+        b_decision = "🔴 대피 (시스템 장악)"
+    elif b_unknown:
+        b_decision = f"🟡 확인된 지표는 안전 (미확인 {b_unknown}개)"
+    else:
+        b_decision = "🟢 안전 (조건 미달)"
 
     # 조건 C 세부 상태 텍스트
     cbp = market['coinbase_premium']
@@ -456,32 +512,40 @@ def get_strategy_message(scenario_type, btc_price, score, c_level, market, oi_dr
     fr_c_stat = f"🟢 숏 과밀 ({fr:.1f}%)" if fr < -50.0 else f"⚪ 대기 ({fr:.1f}%)"
     sweep_stat = "🟢 꼬리 방어" if market['is_sweep_candle'] else "⚪ 대기"
     vwap_stat = "🟢 하단 돌파 회복" if vwap_cross else "⚪ 대기"
+    if 'premium' in failed:
+        cbp_stat = no_data
+    if 'cvd' in failed:
+        cvd_stat = no_data
+    if 'drop24h' in failed:
+        sweep_stat = vwap_stat = no_data
 
-    if c_level == 0:
+    if scenario_type == 'B' and not c_triggered:
+        c_decision = "➔ 판정: ⏸ 보류 (조건 B 대피 신호 우선)"
+    elif c_level == 0:
         c_decision = "➔ 판정: ⚪ 대기 (특이사항 없음)"
     elif c_level == 1:
         c_decision = "➔ 판정: ⚪ 휩쏘 경계 (현물 주체 미확인)"
     elif c_level == 2:
-        c_decision = "➔ 판정: 🟡 1차 분할 진입 (세력 개입 및 찐반등 초입)"
+        c_decision = "➔ 판정: 🟡 1차 분할 진입 (현물 매수 일부 확인)"
     else:
-        c_decision = "➔ 판정: 🟢 강력 매수 스나이핑 (기관 유입 및 100% 스퀴즈 확정)"
+        c_decision = "➔ 판정: 🟢 강력 매수 스나이핑 (현물 매수 신호 모두 충족)"
 
     cond_a_block = f"""══════════════════════
 <b>[조건 A: 온체인/파생/심리 복합 과열 현황]</b>
 <i>(💡 시장이 서서히 과열되며 파생 레버리지 거품이 끼고 있는지를 진단하는 중장기 관점의 사이클 고점 경보기)</i>
 - 온체인 MVRV(40): {mvrv_stat}
 - 파생 레버리지(30): {fr_stat}
-- 고래 엑시트(20): {sopr_stat}
+- 단기 과열(20): {sopr_stat}
 - 심리 및 이격도(10): {fgi_stat}"""
 
     cond_b_block = f"""══════════════════════
 <b>[조건 B: 블랙스완 킬 스위치 현황]</b>
 <i>(💡 건강한 조정이 아닌 시스템 붕괴(연쇄 청산 등)로 인해 즉각 대피해야 할 폭락장 시작 신호)</i>
 - 뱅크런 방어: {peg_stat}
-- 15분 청산맵: {oi_drop_stat}
+- 40분 연쇄 청산: {oi_drop_stat}
 - 5분 투매/베이시스: {flash_stat} / {basis_stat}
 - 24시간 롤링 낙폭: {drop_stat}
-➔ 판정: {"🔴 대피 (시스템 장악)" if scenario_type == 'B' else "🟢 안전 (조건 미달)"}"""
+➔ 판정: {b_decision}"""
 
     cond_c_block = f"""══════════════════════
 <b>[조건 C: 숏 스퀴즈 현물 구조대 현황]</b>
@@ -586,19 +650,19 @@ def main():
     state["last_market_cache"] = {
         "mvrv_ratio": market_data['mvrv_ratio'],
         "sopr_proxy": market_data['sopr'],
-        "fear_greed_index": market_data['fear_greed_index'],
-        "cb_price": market_data['cb_price']
+        "fear_greed_index": market_data['fear_greed_index']
     }
 
     # 타임스탬프 기반 OI 히스토리 분석
-    updated_oi_history, oi_drop_ratio, oi_surge_24h = analyze_oi_history(
+    updated_oi_history, oi_drop_ratio, market_data['liquidation'], oi_surge_24h = analyze_oi_history(
         state.get("oi_history", []),
         market_data['oi_current'],
+        btc_current_price,
         now_ts
     )
     state["oi_history"] = updated_oi_history
 
-    scenario, total_score, current_c_level, deriv_score = analyze_strategy(market_data, oi_drop_ratio, oi_surge_24h)
+    scenario, total_score, current_c_level, deriv_score = analyze_strategy(market_data, oi_surge_24h)
 
     # 최초 실행 시 알림을 발송하지 않고 기준 상태만 기록
     if is_first_run:
@@ -662,6 +726,7 @@ def main():
             print(f"스마트 알림 조건 충족 긴급 발송 완료 (스코어: {total_score}, 시나리오: {scenario}, C등급: {current_c_level})")
         else:
             print("긴급 알림 전송 실패: 다음 스캔 시 재시도를 위해 이전 상태 유지")
+            save_state(state)  # 정규 브리핑 발송일과 OI 기록은 보존
             return
     else:
         # 상향 돌파가 아닐 때는 현재 상태(하향 안정화 포함)를 정상 기록하고 침묵 유지
