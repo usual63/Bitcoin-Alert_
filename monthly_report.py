@@ -12,6 +12,7 @@ RULE_DATE = "2026-12-22"   # 현재 규칙을 정한 날. 이후 데이터만 '�
 MIN_LIVE_DAYS = 365        # 이 기간이 지나기 전에는 규칙 변경을 제안하지 않음
 FEE = 0.001                # 비중 100% 변경당 매매 비용
 CANDIDATES = [(n, b) for n in (50, 75, 100, 120, 150, 200, 250) for b in (0.01, 0.02, 0.03, 0.05)]
+WARMUP = max(n for n, _ in CANDIDATES)   # 이동평균이 만들어지기 전에는 현금 대기라 후보마다 시작일이 다르므로, 이 일수 이후부터 비교
 
 
 def fetch_history():
@@ -137,11 +138,11 @@ def proposal_line(dates, closes, mvrvs):
     if live_days < MIN_LIVE_DAYS:
         return f"- 실전 {live_days}일째: {MIN_LIVE_DAYS}일이 쌓인 뒤부터 변경을 제안합니다"
     current = simulate(closes, mvrvs, TREND_DAYS, TREND_BAND)
-    base_past, base_live = summarize(current[:split]), summarize(current[split:])
+    base_past, base_live = summarize(current[WARMUP:split]), summarize(current[split:])
     best = None
     for days, band in CANDIDATES:
         returns = simulate(closes, mvrvs, days, band)
-        past, live = summarize(returns[:split]), summarize(returns[split:])
+        past, live = summarize(returns[WARMUP:split]), summarize(returns[split:])
         # 과거와 실전 기간 모두에서 위험 대비 수익이 뚜렷하게 낫고 낙폭이 더 크지 않아야 제안
         if (past["sharpe"] > base_past["sharpe"] + 0.1 and live["sharpe"] > base_live["sharpe"] + 0.1
                 and past["mdd"] >= base_past["mdd"] and live["mdd"] >= base_live["mdd"]):
