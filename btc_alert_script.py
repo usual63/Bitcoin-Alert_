@@ -36,7 +36,9 @@ SCAN_LOG_FILE = os.path.join(base_dir, "data", "scans.csv")
 TREND_DAYS = 120      # 추세 판정 이동평균 기간
 TREND_BAND = 0.03     # 이동평균 ±3%를 벗어나야 추세 전환 (잦은 매매 방지)
 MVRV_TRIM = 2.4       # 상승 추세라도 이 값 이상이면 절반만 보유
+MVRV_TRIM_EXIT = 2.16 # 절반 보유 중에는 이 값 아래로 내려와야 100%로 복귀 (기준 근처의 잦은 매매 방지)
 MVRV_CHEAP = 1.0      # 하락 추세라도 이 값 미만이면 30%까지 분할 매수
+MVRV_CHEAP_EXIT = 1.1 # 30% 보유 중에는 이 값 이상이 되어야 0%로 축소 (기준 근처의 잦은 매매 방지)
 
 def load_state():
     default_state = {
@@ -456,12 +458,12 @@ def decide_trend(closes, prev_trend=None):
         trend = "UP" if closes[-1] > ma else "DOWN"
     return trend, ma
 
-def decide_target(trend, mvrv):
+def decide_target(trend, mvrv, prev_target):
     # 비트코인에 배정한 금액 중 보유 비율(%)
     if trend == "UP":
-        return 50 if mvrv >= MVRV_TRIM else 100
+        return 50 if mvrv >= (MVRV_TRIM_EXIT if prev_target == 50 else MVRV_TRIM) else 100
     if trend == "DOWN":
-        return 30 if mvrv < MVRV_CHEAP else 0
+        return 30 if mvrv < (MVRV_CHEAP_EXIT if prev_target == 30 else MVRV_CHEAP) else 0
     return None
 
 
@@ -508,6 +510,12 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
     else:
         trend_stat = "⚪ 일봉 수집 실패, 이전 판정 유지"
         next_line = "일봉 수집 후 표시"
+    mvrv_next = {
+        100: f", MVRV {MVRV_TRIM:.2f} 이상이면 50%로 축소",
+        50: f", MVRV {MVRV_TRIM_EXIT:.2f} 미만이면 100%로 확대",
+        30: f", MVRV {MVRV_CHEAP_EXIT:.2f} 이상이면 0%로 축소",
+        0: f", MVRV {MVRV_CHEAP:.2f} 미만이면 30%까지 분할 매수"
+    }.get(target, "")
 
     mvrv = market['mvrv_ratio']
     if mvrv >= MVRV_TRIM:
@@ -568,7 +576,7 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
 - 추세: {trend_stat}
 - 가치: {mvrv_stat}
 ➔ {get_action_text(target, prev_target)}
-➔ 다음 기준: {next_line}
+➔ 다음 기준: {next_line}{mvrv_next}
 
 ══════════════════════
 <b>[급락 감시]</b>
@@ -671,7 +679,7 @@ def main():
         "trend": trend,
         "ma": ma,
         "close": market_data['closes_1d'][-1] if ma else None,
-        "target": decide_target(trend, market_data['mvrv_ratio'])
+        "target": decide_target(trend, market_data['mvrv_ratio'], state.get("target"))
     }
     log_scan(now_utc, market_data, signal, total_score, scenario, current_c_level)
 
