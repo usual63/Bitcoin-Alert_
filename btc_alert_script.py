@@ -35,8 +35,7 @@ SCAN_LOG_FILE = os.path.join(base_dir, "data", "scans.csv")
 # 매매 규칙 (2013~2026년 일봉으로 검증). 값을 바꾸면 monthly_report.py의 RULE_DATE도 함께 갱신할 것
 TREND_DAYS = 120      # 추세 판정 이동평균 기간
 TREND_BAND = 0.03     # 이동평균 ±3%를 벗어나야 추세 전환 (잦은 매매 방지)
-MVRV_TRIM = 2.4       # 상승 추세라도 이 값 이상이면 절반만 보유
-MVRV_TRIM_EXIT = 2.16 # 절반 보유 중에는 이 값 아래로 내려와야 100%로 복귀 (기준 근처의 잦은 매매 방지)
+MVRV_HIGH = 2.4       # 이 값 이상이면 고평가로 표시만 함 (비중 축소 규칙은 다른 코인 15개에서 재현되지 않아 제외)
 MVRV_CHEAP = 1.0      # 하락 추세라도 이 값 미만이면 30%까지 분할 매수
 MVRV_CHEAP_EXIT = 1.1 # 30% 보유 중에는 이 값 이상이 되어야 0%로 축소 (기준 근처의 잦은 매매 방지)
 
@@ -461,7 +460,7 @@ def decide_trend(closes, prev_trend=None):
 def decide_target(trend, mvrv, prev_target):
     # 비트코인에 배정한 금액 중 보유 비율(%)
     if trend == "UP":
-        return 50 if mvrv >= (MVRV_TRIM_EXIT if prev_target == 50 else MVRV_TRIM) else 100
+        return 100
     if trend == "DOWN":
         return 30 if mvrv < (MVRV_CHEAP_EXIT if prev_target == 30 else MVRV_CHEAP) else 0
     return None
@@ -472,7 +471,6 @@ def decide_target(trend, mvrv, prev_target):
 # =========================================================================
 TARGET_TITLES = {
     100: "🟢 [매수·보유]",
-    50: "🟠 [절반 보유]",
     30: "🟡 [분할 매수만]",
     0: "🔴 [매도·현금]",
     None: "⚪ [판정 보류]"
@@ -511,14 +509,12 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
         trend_stat = "⚪ 일봉 수집 실패, 이전 판정 유지"
         next_line = "일봉 수집 후 표시"
     mvrv_next = {
-        100: f", MVRV {MVRV_TRIM:.2f} 이상이면 50%로 축소",
-        50: f", MVRV {MVRV_TRIM_EXIT:.2f} 미만이면 100%로 확대",
         30: f", MVRV {MVRV_CHEAP_EXIT:.2f} 이상이면 0%로 축소",
         0: f", MVRV {MVRV_CHEAP:.2f} 미만이면 30%까지 분할 매수"
     }.get(target, "")
 
     mvrv = market['mvrv_ratio']
-    if mvrv >= MVRV_TRIM:
+    if mvrv >= MVRV_HIGH:
         mvrv_stat = f"🟠 고평가 (MVRV {mvrv:.2f})"
     elif mvrv < MVRV_CHEAP:
         mvrv_stat = f"🟢 저평가 (MVRV {mvrv:.2f})"
@@ -564,7 +560,7 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
     prefix = "🌅 <b>[오전 07:30 정규 브리핑]</b>\n" if alert_mode == "DAILY" else "⚡ <b>[신호 변경 알림]</b>\n"
     crash_line = ""
     if scenario_type == 'B':
-        crash_line = "\n🚨 <b>급락 경보</b>: 레버리지를 정리하고 신규 매수를 멈추십시오. 현물은 투매하지 말고 권장 비중을 따르십시오.\n"
+        crash_line = "\n🚨 <b>급락 경보</b>: 레버리지를 정리하십시오. 현물은 투매하지 말고 권장 비중을 따르십시오.\n"
     target_text = "판정 보류" if target is None else f"{target}%"
     if target is not None and prev_target is not None and prev_target != target:
         target_text += f" (이전 {prev_target}%)"
@@ -587,7 +583,7 @@ def get_strategy_message(market, scenario_type, score, c_level, deriv_score, oi_
 ➔ 판정: {b_decision}
 
 ══════════════════════
-<b>[참고 지표 (매매 판단에 미사용)]</b>
+<b>[참고 지표 (예측력 확인 안 됨, 매매에 쓰지 마십시오)]</b>
 - 과열 점수: {score}점 / 100점
 - 파생: {fr_icon} 펀딩 {fr:.1f}% / OI {oi_surge_24h:+.1f}%
 - 30일 평균가 대비: {gap_stat}
