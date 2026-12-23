@@ -1,7 +1,13 @@
-"""월간 신호 성적표: 데이터 품질, 신호 결과, 규칙 성과. 매매 규칙은 동결되어 있다."""
-from datetime import datetime, timedelta
+"""월간 신호 성적표: 현재 상태, 데이터 품질, 신호 결과, 규칙 성과. 매매 규칙은 동결되어 있다.
 
-from btc_alert_script import TREND_BAND, TREND_DAYS, decide_target, get_json, load_scans, send_telegram_message
+평시에는 일일 알림이 없으므로, 봇이 살아 있는지 확인하는 정기 메시지를 겸한다 (무음).
+"""
+from datetime import datetime, timedelta, timezone
+
+from btc_alert_script import (
+    KST, TREND_BAND, TREND_DAYS, decide_target, decide_trend, get_json, load_scans, load_state, now_utc,
+    send_telegram_message, threshold_lines
+)
 
 RULE_DATE = "2026-12-22"   # 현재 규칙을 정한 날. 이후 데이터만 '규칙을 만들 때 쓰지 않은 기간'으로 인정
 FEE = 0.001                # 비중 100% 변경당 매매 비용
@@ -59,7 +65,7 @@ def quality_lines(scans, history, today):
     since = (today - timedelta(days=30)).strftime("%Y-%m-%d")
     recent = [s for s in scans if s["utc"][:10] >= since]
     if not recent:
-        return ["- 최근 30일 기록 없음"]
+        return ["• 최근 30일 기록 없음"]
     times = [datetime.strptime(s["utc"], "%Y-%m-%d %H:%M:%S") for s in recent]
     gaps = [(b - a).total_seconds() / 3600 for a, b in zip(times, times[1:])]
     failures = {}
@@ -72,10 +78,10 @@ def quality_lines(scans, history, today):
         ref = history.get((t - timedelta(days=1)).strftime("%Y-%m-%d"))
         if s["close_1d"] and ref:
             diffs.append(abs(float(s["close_1d"]) / ref[0] - 1) * 100)
-    lines = [f"- 브리핑 기록 {len(recent)}건, 최장 공백 {max(gaps, default=0):.1f}시간"]
-    lines.append("- 수집 실패: " + (", ".join(f"{k} {v}회" for k, v in sorted(failures.items())) or "없음"))
+    lines = [f"• 점검 기록 {len(recent)}건, 최장 공백 {max(gaps, default=0):.1f}시간"]
+    lines.append("• 수집 실패: " + (", ".join(f"{k} {v}회" for k, v in sorted(failures.items())) or "없음"))
     if diffs:
-        lines.append(f"- 출처 간 종가 차이: 최대 {max(diffs):.2f}%" + (" ⚠️ 확인 필요" if max(diffs) > 2 else ""))
+        lines.append(f"• 출처 간 종가 차이: 최대 {max(diffs):.2f}%" + (" ⚠️ 확인 필요" if max(diffs) > 2 else ""))
     return lines
 
 
@@ -105,11 +111,47 @@ def scorecard_lines(events, history):
                 average = sum(m for m, _ in moves) / len(moves)
                 hits = sum(m * d > 0 for m, d in moves)
                 parts.append(f"{horizon}일 뒤 평균 {average:+.1f}%, 적중 {hits}/{len(moves)}")
-        lines.append(f"- {name} {len(group)}회: " + (" / ".join(parts) or "결과 대기"))
-    return lines or ["- 아직 기록된 신호 없음"]
+        lines.append(f"• {name} {len(group)}회: " + (" / ".join(parts) or "결과 대기"))
+    return lines or ["• 아직 기록된 신호 없음"]
 
 
-def build_report(history, scans, today):
+def regime_days(closes):
+    # 현재 추세가 이어진 일수
+    trend, since = None, TREND_DAYS
+    for end in range(TREND_DAYS, len(closes) + 1):
+        current = decide_trend(closes[end - TREND_DAYS:end], trend)[0]
+        if current != trend:
+            trend, since = current, end
+    return len(closes) - since + 1
+
+
+def status_lines(state, scans, closes, mvrvs, now):
+    # 봇이 마지막으로 점검한 값 기준
+    target = state["target"]
+    if target is None or not scans:
+        return ["• 점검 기록 없음 ⚠️ 확인 필요"]
+    # 실현가격 기록이 없으면 CoinMetrics의 같은 일자 값으로 역산 (예전 행은 종가와 MVRV의 일자가 달라 쓰지 않는다)
+    realized_price = next((float(s["realized_price"]) for s in reversed(scans) if s.get("realized_price")), closes[-1] / mvrvs[-1])
+    checked = datetime.strptime(scans[-1]["utc"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    last_month = (now.astimezone(KST).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    changes = f"{sum(day.startswith(last_month) for _, _, day, _ in signal_events(scans))}회"
+    if not any(s["utc"].startswith(last_month) for s in scans):
+        changes = "기록 없음"
+    lines = [
+        f"• 목표 비중: {target}% ({'상승' if state['trend'] == 'UP' else '하락'} 추세 {regime_days(closes)}일째)",
+        *threshold_lines(target, float(scans[-1]["ma"]), realized_price),
+        f"• 지난달({last_month}) 비중 변경: {changes}"
+    ]
+    if target < 100:
+        lines.append(f"• 대기 현금 {100 - target}%의 원화 예치금 이용료·CMA·MMF 이자 운용 상태를 점검하세요")
+    lines.append("• 규칙 동결 원칙 유지: 매매 규칙은 바뀌지 않았습니다")
+    # 점검은 하루 한 번이므로 36시간이 넘으면 최소 하루가 빠진 것
+    is_late = now - checked > timedelta(hours=36)
+    lines.append(f"• 마지막 점검: {checked.astimezone(KST):%Y-%m-%d %H:%M} KST" + (" ⚠️ 확인 필요" if is_late else ""))
+    return lines
+
+
+def build_report(history, scans, state, now):
     dates = sorted(history)
     closes = [history[d][0] for d in dates]
     mvrvs = [history[d][1] for d in dates]
@@ -119,10 +161,11 @@ def build_report(history, scans, today):
 
     def compare(label, start):
         a, b = summarize(rule[start:]), summarize(hold[start:])
-        return f"- {label}: 규칙 {a['total']:+,.0f}% (낙폭 {a['mdd']:.0f}%) / 보유 {b['total']:+,.0f}% (낙폭 {b['mdd']:.0f}%)"
+        return f"• {label}: 규칙 {a['total']:+,.0f}% (낙폭 {a['mdd']:.0f}%) / 보유 {b['total']:+,.0f}% (낙폭 {b['mdd']:.0f}%)"
 
-    lines = ["📊 <b>[월간 신호 성적표] 비트코인</b>", f"기준일 {dates[-1]}", "", "<b>데이터 품질 (최근 30일)</b>"]
-    lines += quality_lines(scans, history, today)
+    lines = ["📊 <b>[월간 신호 성적표] 비트코인</b>", f"기준일 {dates[-1]}", "", "<b>현재 상태</b>"]
+    lines += status_lines(state, scans, closes, mvrvs, now)
+    lines += ["", "<b>데이터 품질 (최근 30일)</b>"] + quality_lines(scans, history, now)
     lines += ["", "<b>신호 결과</b>"] + scorecard_lines(signal_events(scans), history)
     lines += ["", "<b>규칙 성과</b>", compare("최근 30일", -30), compare("최근 1년", -365)]
     if split < len(dates):
@@ -133,7 +176,7 @@ def build_report(history, scans, today):
 def main():
     kind = "BRIEFING"
     try:
-        report = build_report(fetch_history(), load_scans(), datetime.utcnow())
+        report = build_report(fetch_history(), load_scans(), load_state(), now_utc())
     except Exception as e:
         print(f"월간 성적표 생성 실패: {type(e).__name__}: {e}")
         report = f"🚨 월간 성적표 생성 실패 ({type(e).__name__})"

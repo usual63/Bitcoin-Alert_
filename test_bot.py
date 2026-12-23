@@ -18,7 +18,9 @@ import monthly_report
 
 T1 = date(2026, 12, 22)                 # 확정 일봉 일자
 SMA = 72000.0
-ENV = {"TELEGRAM_BOT_TOKEN": "TOKEN", "TELEGRAM_CHAT_ID": "main", "HEALTHCHECKS_PING_URL": "https://hc-ping.com/uuid"}
+PING = "https://hc-ping.com/uuid"
+ENV = {"TELEGRAM_BOT_TOKEN": "TOKEN", "TELEGRAM_CHAT_ID": "main", "HEALTHCHECKS_PING_URL": PING}
+BACKUP_RUN = datetime(2026, 12, 23, 4, 25, tzinfo=timezone.utc)   # KST 13:25
 
 
 def closes_ending_at(last, days=200):
@@ -72,6 +74,9 @@ class World:
         if host == "community-api.coinmetrics.io":
             if params["metrics"] == "CapMVRVFF":
                 return Response({"data": [{"time": f"{T1}T00:00:00.000000000Z", "CapMVRVFF": "1.021"}]})
+            if params["metrics"] == "PriceUSD,CapMVRVCur":   # 월간 성적표의 전체 이력
+                return Response({"data": [{"time": f"{T1 - timedelta(days=i)}T00:00:00.000000000Z", "PriceUSD": str(c), "CapMVRVCur": "0.9"}
+                                          for i, c in enumerate(reversed(self.closes))]})
             rows = [{"time": f"{d}T00:00:00.000000000Z", "CapMVRVCur": str(v)} for d, v in sorted(self.mvrv.items())]
             return Response({"data": rows + ([] if T1 in self.mvrv else [{"time": f"{T1}T00:00:00.000000000Z", "PriceUSD": "1"}])})
         if host == "bitcoin-data.com":
@@ -121,10 +126,11 @@ class BotTest(unittest.TestCase):
         with open(bot.STATE_FILE) as f:
             return json.load(f)
 
-    def execute(self, *argv):
+    def execute(self, *argv, force=False):
         """(종료 코드, 콘솔 출력)"""
         out = io.StringIO()
-        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch("sys.argv", ["bot", *argv]), \
+        env = {**self.env, "FORCE_SEND": "true" if force else ""}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.argv", ["bot", *argv]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             try:
                 bot.main()
@@ -169,22 +175,18 @@ class PriceSources(BotTest):
 
     def test_coinbase_down_uses_kraken(self):
         self.world.down = {"api.exchange.coinbase.com"}
-        code, _ = self.execute()
+        self.assertEqual(self.execute()[0], 0)
+        self.assertEqual(self.world.sent, [])   # 판정에 지장이 없으므로 기록에만 남긴다
+        self.assertEqual(self.rows()[0]["price_source"], "Kraken")
+        self.execute(force=True)
         text = self.world.sent[0]["text"]
-        self.assertEqual(code, 0)
         self.assertIn("[백업 시세 사용: Kraken]", text.splitlines()[0])
         self.assertIn("• 시세 소스: Kraken", text)
-        self.assertEqual(self.rows()[0]["price_source"], "Kraken")
 
-    def test_price_gap_badge(self):
-        self.world.kraken_scale = 1.011
-        self.execute()
-        self.assertIn("[시세 소스 괴리 주의]", self.world.sent[0]["text"].splitlines()[0])
-
-    def test_no_badge_when_sources_agree(self):
+    def test_small_price_gap_is_quiet(self):
         self.world.kraken_scale = 1.009
         self.execute()
-        self.assertTrue(self.world.sent[0]["text"].startswith("<b>[유지 · 무음]"))
+        self.assertEqual(self.world.sent, [])
 
     def test_missing_last_close_is_rejected(self):
         self.world.closes = self.world.closes[:-1]
@@ -202,19 +204,19 @@ class PriceSources(BotTest):
         self.assertEqual(len(self.world.sent), 1)
         self.assertIn("[OPS]", self.world.sent[0]["text"])
         self.assertFalse(self.world.sent[0]["disable_notification"])
-        self.assertEqual(self.world.pings, ["https://hc-ping.com/uuid/fail"])
+        self.assertEqual(self.world.pings, [PING + "/fail"])
         self.assertEqual(self.state(), before)
         self.assertNotIn("secret url", out)
 
     def test_krw_and_fx_fallback(self):
         self.world.down = {"api.upbit.com", "open.er-api.com"}
-        self.execute()
+        self.execute(force=True)
         self.assertIn("• 빗썸 원화가: ₩72,000,000", self.world.sent[0]["text"])
         self.assertIn(f"• 실시간 김치프리미엄: {(72e6 / (48438 * 1470) - 1) * 100:+.2f}%", self.world.sent[0]["text"])
 
-    def test_krw_down_keeps_briefing(self):
+    def test_krw_down_does_not_stop_check(self):
         self.world.down = {"api.upbit.com", "api.bithumb.com"}
-        code, _ = self.execute()
+        code, _ = self.execute(force=True)
         self.assertEqual(code, 0)
         self.assertIn("• 실시간 김치프리미엄: 조회 지연", self.world.sent[0]["text"])
         self.assertEqual(self.rows()[0]["failed"], "krw")
@@ -226,107 +228,208 @@ class DateGate(BotTest):
         self.world.mvrv = {T1 - timedelta(days=1): 0.93}
 
     def test_waits_before_gate(self):
-        self.world.now = datetime(2026, 12, 23, 4, 9, tzinfo=timezone.utc)   # KST 13:09
+        self.world.now = datetime(2026, 12, 23, 4, 14, tzinfo=timezone.utc)   # KST 13:14
         before = self.state()
         code, _ = self.execute()
         self.assertEqual((code, self.world.sent, self.world.pings), (0, [], []))
         self.assertEqual(self.state(), before)
+        self.assertFalse(os.path.exists(bot.SCAN_LOG_FILE))
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [15, 15])
         self.assertNotIn("bitcoin-data.com", [h for h, _ in self.world.calls])
 
     def test_bgeometrics_after_gate(self):
-        self.world.now = datetime(2026, 12, 23, 4, 10, tzinfo=timezone.utc)  # KST 13:10
+        self.world.now = datetime(2026, 12, 23, 4, 15, tzinfo=timezone.utc)  # KST 13:15
         self.execute()
+        self.assertEqual(self.world.sent, [])
+        self.assertEqual((self.rows()[0]["mvrv"], self.rows()[0]["mvrv_source"]), ("0.91", "BGeometrics"))
+        self.execute(force=True)
         text = self.world.sent[0]["text"]
         self.assertIn("• 온체인 소스: BGeometrics", text)
         self.assertIn("[백업 온체인 사용: BGeometrics]", text.splitlines()[0])
-        self.assertIn("• 확정 MVRV: 0.910", text)
 
-    def test_stale_everywhere_uses_cache_with_badge(self):
+    def test_delay_after_gate_sends_silent_notice(self):
         self.world.bg = {"d": "2026-12-21", "mvrv": "0.93"}
         code, _ = self.execute()
-        text = self.world.sent[0]["text"]
-        self.assertEqual(code, 0)
-        self.assertIn("[온체인 데이터 지연 · 기준일 2026-12-21]", text.splitlines()[0])
-        self.assertEqual(self.world.pings, ["https://hc-ping.com/uuid"])
+        self.assertEqual((code, len(self.world.sent)), (0, 1))
+        self.assertIs(self.world.sent[0]["disable_notification"], True)
+        self.assertIn("[온체인 데이터 지연 · 기준일 2026-12-21]", self.world.sent[0]["text"].splitlines()[0])
+        self.assertEqual(self.world.pings, [PING])
         self.assertEqual(self.rows()[0]["mvrv"], "")
         self.assertEqual(self.state()["last_market_cache"], {"mvrv_ratio": 0.93, "mvrv_date": "2026-12-21"})
+        self.assertEqual(self.state()["last_checked_utc_date"], "2026-12-22")
+        self.world.now = BACKUP_RUN
+        self.execute()
+        self.assertEqual((len(self.world.sent), len(self.rows())), (1, 1))
 
-    def test_both_failed_briefs_from_cache_and_alerts_ops(self):
+    def test_both_sources_failing_is_ops_and_retried(self):
         self.world.down = {"community-api.coinmetrics.io", "bitcoin-data.com"}
-        code, _ = self.execute()
-        self.assertEqual(code, 0)
-        self.assertIn("[온체인 데이터 지연 · 기준일 2026-12-21]", self.world.sent[0]["text"])
-        self.assertIn("[OPS]", self.world.sent[1]["text"])
-        self.assertEqual(self.world.pings, ["https://hc-ping.com/uuid/fail"])
+        before = self.state()
+        self.assertEqual(self.execute()[0], 1)
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertIn("[OPS]", self.world.sent[0]["text"])
+        self.assertIs(self.world.sent[0]["disable_notification"], False)
+        self.assertEqual(self.state(), before)
+        self.assertFalse(os.path.exists(bot.SCAN_LOG_FILE))
+        self.world.now, self.world.down, self.world.mvrv = BACKUP_RUN, set(), {T1: 0.905}
+        self.assertEqual(self.execute()[0], 0)
+        self.assertEqual((len(self.world.sent), len(self.rows())), (1, 1))
+        self.assertEqual(self.world.pings, [PING + "/fail", PING])
 
     def test_no_value_at_all_is_fatal(self):
-        self.world.down = {"community-api.coinmetrics.io", "bitcoin-data.com"}
+        self.world.mvrv, self.world.bg = {}, {"d": "2026-12-15", "mvrv": "0.93"}
         self.set_state(trend="DOWN", target=30)
-        code, _ = self.execute()
-        self.assertEqual(code, 1)
+        self.assertEqual(self.execute()[0], 1)
         self.assertEqual(len(self.world.sent), 1)
         self.assertIn("[OPS]", self.world.sent[0]["text"])
 
-    def test_forced_early_test_does_not_consume_daily_slot(self):
+    def test_forced_early_status_keeps_regular_check(self):
         self.world.now = datetime(2026, 12, 23, 3, 30, tzinfo=timezone.utc)   # KST 12:30
         self.world.bg = {"d": "2026-12-21", "mvrv": "0.93"}
-        self.env["FORCE_SEND"] = "true"
-        self.execute()
-        self.env["FORCE_SEND"] = ""
+        self.execute(force=True)
+        self.assertEqual((len(self.world.sent), self.world.pings), (1, []))
+        self.assertFalse(os.path.exists(bot.SCAN_LOG_FILE))
         self.world.now = datetime(2026, 12, 23, 4, 20, tzinfo=timezone.utc)
         self.world.mvrv = {T1: 0.905}
         self.execute()
-        self.assertEqual(len(self.world.sent), 2)
-        self.assertNotIn("데이터 지연", self.world.sent[1]["text"])
+        self.assertEqual((len(self.world.sent), self.world.pings), (1, [PING]))
+        self.assertEqual([r["mvrv"] for r in self.rows()], ["0.905"])
 
 
-class Delivery(BotTest):
-    def test_second_run_is_blocked(self):
+class DailyPolicy(BotTest):
+    """평시에는 보내지 않고, 예외가 있을 때만 보낸다"""
+    def test_quiet_day_sends_nothing_but_completes_check(self):
+        code, _ = self.execute()
+        self.assertEqual((code, self.world.sent), (0, []))
+        self.assertNotIn("api.telegram.org", [h for h, _ in self.world.calls])
+        self.assertEqual([(r["date_utc"], r["target"], r["mvrv"]) for r in self.rows()], [("2026-12-22", "30", "0.905")])
+        state = self.state()
+        self.assertEqual((state["last_checked_utc_date"], state["last_sent_utc_date"]), ("2026-12-22", None))
+        self.assertEqual((state["trend"], state["target"]), ("DOWN", 30))
+        self.assertEqual(self.world.pings, [PING])
+
+    def test_backup_run_on_checked_day_does_nothing(self):
+        self.execute()
+        before, calls = self.state(), len(self.world.calls)
+        self.world.now = BACKUP_RUN
         self.assertEqual(self.execute()[0], 0)
-        self.assertEqual(self.state()["last_sent_utc_date"], "2026-12-22")
-        self.assertEqual(self.execute()[0], 0)
+        self.assertEqual(len(self.world.calls), calls)   # 외부 호출 자체가 없다
+        self.assertEqual((self.world.sent, self.world.pings, len(self.rows())), ([], [PING], 1))
+        self.assertEqual(self.state(), before)
+
+    def test_forced_status_on_checked_day_is_silent(self):
+        self.execute()
+        self.assertEqual(self.execute(force=True)[0], 0)
         self.assertEqual(len(self.world.sent), 1)
-        self.assertEqual(self.world.pings, ["https://hc-ping.com/uuid"])
-        self.env["FORCE_SEND"] = "true"
-        self.execute()
-        self.assertEqual(len(self.world.sent), 2)
-        self.assertEqual(len(self.rows()), 1)
-
-    def test_change_after_briefing_is_sent(self):
-        self.execute()
-        self.world.mvrv = {T1: 1.2}
-        self.execute()
-        self.assertIn("30% → 0% (-30%p)", self.world.sent[1]["text"])
-        self.assertEqual([r["target"] for r in self.rows()], ["30", "0"])
-
-    def test_hold_is_silent(self):
-        self.execute()
         self.assertIs(self.world.sent[0]["disable_notification"], True)
         self.assertEqual(self.world.sent[0]["parse_mode"], "HTML")
+        self.assertTrue(self.world.sent[0]["text"].startswith("<b>[유지 · 무음] 비트코인 목표 비중: 30% 유지</b>"))
+        self.assertIn("<blockquote expandable>", self.world.sent[0]["text"])
+        self.assertEqual((len(self.rows()), self.world.pings), (1, [PING]))
 
-    def test_action_rings(self):
+    def test_target_change_rings(self):
         self.world.closes = closes_ending_at(80000.0)
         self.world.krw = 80_000_000.0
         self.execute()
+        self.assertEqual(len(self.world.sent), 1)
         sent = self.world.sent[0]
         self.assertIs(sent["disable_notification"], False)
         self.assertIn("<b>🚨 [ACTION REQUIRED] 목표 비중 변경: 30% → 100% (+70%p)</b>", sent["text"].splitlines()[0])
         self.assertIn("고김프 구간", sent["text"])
         self.assertIn("2029년 과세 대비", sent["text"])
         self.assertEqual((self.state()["trend"], self.state()["target"]), ("UP", 100))
+        self.assertEqual((self.rows()[0]["target"], self.world.pings), ("100", [PING]))
 
-    def test_telegram_failure_keeps_state(self):
-        self.world.telegram_status = 500
+    def test_change_found_by_forced_run_rings_once(self):
+        self.execute()
+        self.world.mvrv = {T1: 1.2}
+        self.execute(force=True)
+        self.assertIs(self.world.sent[0]["disable_notification"], False)
+        self.assertIn("30% → 0% (-30%p)", self.world.sent[0]["text"])
+        self.assertEqual((self.state()["target"], len(self.rows())), (0, 1))
+        next_day = T1 + timedelta(days=1)
+        self.world.now += timedelta(days=1)
+        with mock.patch(__name__ + ".T1", next_day):
+            self.world.mvrv = {next_day: 1.05}
+            self.execute()
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertEqual([r["target"] for r in self.rows()], ["30", "0"])
+
+    def test_price_gap_sends_silent_notice(self):
+        self.world.kraken_scale = 1.011
+        self.execute()
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertIs(self.world.sent[0]["disable_notification"], True)
+        self.assertIn("[시세 소스 괴리 주의]", self.world.sent[0]["text"].splitlines()[0])
+        self.assertEqual(self.world.pings, [PING])
+
+    def test_coincident_reasons_are_one_ringing_message(self):
+        self.world.closes = closes_ending_at(80000.0)
+        self.world.kraken_scale = 1.011
+        self.world.mvrv, self.world.bg = {T1 - timedelta(days=1): 0.93}, {"d": "2026-12-15", "mvrv": "0.9"}
+        self.env["BITHUMB_COUPON_START_DATE"] = "2026-11-24"   # 30일차
+        self.execute()
+        self.assertEqual(len(self.world.sent), 1)
+        lines = self.world.sent[0]["text"].splitlines()
+        self.assertIs(self.world.sent[0]["disable_notification"], False)
+        self.assertIn("[온체인 데이터 지연 · 기준일 2026-12-21] [시세 소스 괴리 주의]", lines[0])
+        self.assertIn("[ACTION REQUIRED]", lines[1])
+        self.assertIn("쿠폰 만료 임박", lines[-1])
+
+    def test_coupon_reminder_only_on_day_28_and_30(self):
+        for day in range(26, 33):
+            with self.subTest(day=day):
+                self.world.sent.clear()
+                self.set_state(trend="DOWN", target=30)
+                self.env["BITHUMB_COUPON_START_DATE"] = str(date(2026, 12, 23) - timedelta(days=day - 1))
+                self.execute()
+                expected = [("🎟 빗썸 0.04% 수수료 쿠폰 만료 임박 — 갱신 확인", True)] if day in (28, 30) else []
+                self.assertEqual([(m["text"], m["disable_notification"]) for m in self.world.sent], expected)
+
+    def test_coupon_reminder_is_not_repeated_after_manual_status(self):
+        self.env["BITHUMB_COUPON_START_DATE"] = "2026-11-24"   # 30일차
+        self.world.now = datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc)   # KST 11:00, T-1 온체인 미갱신
+        self.world.mvrv, self.world.bg = {T1 - timedelta(days=1): 0.93}, {"d": "2026-12-15", "mvrv": "0.9"}
+        self.execute(force=True)
+        self.assertIn("쿠폰 만료 임박", self.world.sent[0]["text"].splitlines()[-1])
+        self.world.now, self.world.mvrv = datetime(2026, 12, 23, 4, 20, tzinfo=timezone.utc), {T1: 0.905}
+        self.execute()
+        self.assertEqual((len(self.world.sent), len(self.rows()), self.world.pings), (1, 1, [PING]))
+
+    def test_required_message_failure_is_retried(self):
+        def change(): self.world.closes = closes_ending_at(80000.0)
+        def gap(): self.world.kraken_scale = 1.011
+        def coupon(): self.env["BITHUMB_COUPON_START_DATE"] = "2026-11-24"
+        for reason in (change, gap, coupon):
+            with self.subTest(reason=reason.__name__):
+                self.doCleanups()
+                self.setUp()
+                reason()
+                self.world.telegram_status = 500
+                before = self.state()
+                self.assertEqual(self.execute()[0], 1)
+                self.assertEqual(self.state(), before)
+                self.assertFalse(os.path.exists(bot.SCAN_LOG_FILE))
+                self.assertEqual(self.world.pings, [PING + "/fail"])
+                self.world.telegram_status, self.world.now = 200, BACKUP_RUN
+                self.assertEqual(self.execute()[0], 0)
+                self.assertEqual((len(self.world.sent), len(self.rows())), (1, 1))
+                self.assertEqual(self.state()["last_checked_utc_date"], "2026-12-22")
+                self.assertEqual(self.world.pings, [PING + "/fail", PING])
+
+    def test_log_failure_is_not_reported_as_healthy(self):
+        open(os.path.dirname(bot.SCAN_LOG_FILE), "w").close()   # data 폴더 자리에 파일이 있어 기록할 수 없다
         before = self.state()
         self.assertEqual(self.execute()[0], 1)
-        self.assertEqual(self.state(), before)
-        self.assertFalse(os.path.exists(bot.SCAN_LOG_FILE))
-        self.assertEqual(self.world.pings, ["https://hc-ping.com/uuid/fail"])
-        self.world.telegram_status = 200
-        self.assertEqual(self.execute()[0], 0)
-        self.assertEqual(len(self.world.sent), 1)
+        self.assertEqual((self.state(), self.world.pings), (before, [PING + "/fail"]))
+        self.assertIn("scans.csv", self.world.sent[0]["text"])
 
+    def test_state_from_previous_version_counts_as_checked(self):
+        self.set_state(trend="DOWN", target=30, last_sent_utc_date="2026-12-22")
+        self.assertEqual(self.execute()[0], 0)
+        self.assertEqual(self.world.calls, [])
+
+
+class Delivery(BotTest):
     def test_routing(self):
         def route(kind, **env):
             self.world.sent.clear()
@@ -351,7 +454,7 @@ class Delivery(BotTest):
         self.assertEqual(self.world.pings, [])
 
     def test_timeouts(self):
-        self.execute()
+        self.execute(force=True)
         self.assertEqual({t for h, t in self.world.calls if h != "hc-ping.com"}, {15})
         self.assertEqual({t for h, t in self.world.calls if h == "hc-ping.com"}, {10})
 
@@ -359,6 +462,7 @@ class Delivery(BotTest):
         before = self.state()
         code, out = self.execute("--dry-run")
         self.assertEqual(code, 0)
+        self.assertIn("평시라 실제로는 발송하지 않음", out)
         self.assertIn("<blockquote expandable>", out)
         self.assertEqual((self.world.sent, self.world.pings, self.state()), ([], [], before))
         self.assertFalse(os.path.exists(bot.SCAN_LOG_FILE))
@@ -390,7 +494,7 @@ class Message(BotTest):
             self.world.sent.clear()
             self.world.closes, self.world.mvrv = closes_ending_at(closes), {T1: mvrv}
             self.set_state(trend=None, target=prev)
-            self.execute()
+            self.execute(force=True)
             self.check_html(self.world.sent[0]["text"])
 
     def test_dynamic_text_is_escaped(self):
@@ -400,33 +504,15 @@ class Message(BotTest):
         self.assertIn("a&lt;b &amp; c&gt;d", self.world.sent[0]["text"])
 
     def test_no_removed_content(self):
-        self.execute()
+        self.execute(force=True)
+        self.assertIn("(30일 변화율 누적 중)", self.world.sent[0]["text"])
         for word in ("<pre", "과열", "반등", "펀딩", "프리미엄 지수", "공포탐욕", "CVD", "급락", "MEXC"):
             self.assertNotIn(word, self.world.sent[0]["text"])
-
-    def test_month_start(self):
-        self.execute()
-        self.assertNotIn("월간 요약", self.world.sent[0]["text"])
-        self.assertIn("(30일 변화율 누적 중)", self.world.sent[0]["text"])
-        self.world.now = datetime(2027, 1, 1, 4, 20, tzinfo=timezone.utc)
-        with mock.patch(__name__ + ".T1", date(2026, 12, 31)):
-            self.world.mvrv = {date(2026, 12, 31): 0.905}
-            self.execute()
-        text = self.world.sent[1]["text"]
-        self.assertIn("월간 요약 (2026-12)", text)
-        self.assertIn("• 지난달 비중 변경: 0회", text)
-        self.assertIn("대기 현금 70%의 원화 예치금", text)
-        self.assertLess(text.index("월간 요약"), text.index("</blockquote>"))
-        self.check_html(text)
-
-    def test_regime_days(self):
-        self.assertEqual(bot.regime_days([100.0 + i for i in range(130)] + [50.0] * 5), (5, False))
-        self.assertEqual(bot.regime_days([100.0 - i * 0.4 for i in range(150)]), (31, True))
 
     def test_coupon_reminder(self):
         with mock.patch.dict(os.environ, {"BITHUMB_COUPON_START_DATE": "2026-12-01"}), contextlib.redirect_stdout(io.StringIO()):
             shown = [d for d in range(1, 61) if bot.coupon_reminder(date(2026, 11, 30) + timedelta(days=d))]
-            self.assertEqual(shown, [28, 29, 30, 58, 59, 60])
+            self.assertEqual(shown, [28, 30, 58, 60])
             self.assertIsNone(bot.coupon_reminder(date(2026, 11, 29)))
             os.environ["BITHUMB_COUPON_START_DATE"] = "12/01"
             self.assertIsNone(bot.coupon_reminder(date(2026, 12, 28)))
@@ -452,11 +538,57 @@ class ScanLog(BotTest):
         self.assertEqual((row["date_utc"], row["close_1d"], row["trend"], row["target"], row["mvrv"], row["mvrv_source"]),
                          ("2026-12-22", "45023.0", "DOWN", "30", "0.905", "CoinMetrics"))
 
-        # 월간 성적표가 예전 행과 새 행을 함께 읽는다
-        history = {str(T1 - timedelta(days=i)): (c, 0.9) for i, c in enumerate(reversed(self.world.closes))}
-        report = monthly_report.build_report(history, bot.load_scans(), datetime(2027, 1, 1))
-        self.assertIn("브리핑 기록 2건", report)
-        self.assertNotIn("제안", report)
+
+class MonthlyReport(BotTest):
+    def send(self, now=datetime(2027, 1, 1, 2, 13, tzinfo=timezone.utc)):   # KST 11:13
+        with mock.patch.object(monthly_report, "now_utc", lambda: now), mock.patch.dict(os.environ, self.env, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            monthly_report.main()
+        return self.world.sent[-1]
+
+    def log(self, day, target, **extra):
+        bot.log_scan({"utc": f"2026-12-{day} 04:20:00", "price": 48000, "close_1d": 48000, "ma": 72000, "trend": "DOWN",
+                      "target": target, "date_utc": f"2026-12-{day - 1}", **extra})
+
+    def test_silent_report_with_current_status(self):
+        for day, target in ((23, 30), (24, 0), (30, 0), (31, 30)):
+            self.log(day, target, mvrv=0.96, realized_price=50000)
+        sent = self.send()
+        self.assertIs(sent["disable_notification"], True)
+        for line in ("• 목표 비중: 30% (하락 추세 81일째)", "• 100% 전환선: 일봉 종가 $74,160 초과 시",
+                     "• 0% 축소선: MVRV 1.1 이상 (현 환산 $55,000 · 동적 변동)", "• 지난달(2026-12) 비중 변경: 2회",
+                     "• 대기 현금 70%의 원화 예치금 이용료·CMA·MMF 이자 운용 상태를 점검하세요", "• 마지막 점검: 2026-12-31 13:20 KST"):
+            self.assertIn(line, sent["text"].splitlines())
+        for word in ("제안", "후보", "15개"):
+            self.assertNotIn(word, sent["text"])
+        checker = TagChecker()
+        checker.feed(sent["text"])
+        self.assertEqual((checker.stack, checker.seen), ([], {("b", ())}))
+
+    def test_fully_invested_has_no_cash_line(self):
+        self.set_state(trend="UP", target=100)
+        self.log(31, 100, realized_price=50000)
+        text = self.send()["text"]
+        self.assertIn("• 하락 전환선: 일봉 종가 $69,840 미만 시", text)
+        self.assertNotIn("대기 현금", text)
+
+    def test_stopped_bot_is_flagged(self):
+        self.log(29, 30, realized_price=50000)
+        self.assertIn("• 마지막 점검: 2026-12-29 13:20 KST ⚠️ 확인 필요", self.send()["text"])
+
+    def test_old_rows_do_not_distort_realized_price(self):
+        # 예전 행은 종가와 MVRV의 일자가 다를 수 있으므로 CoinMetrics의 같은 일자 값(45023 / 0.9)으로 환산한다
+        self.log(23, 30, mvrv=0.5)
+        self.assertIn(f"현 환산 ${45023 / 0.9 * 1.1:,.0f}", self.send()["text"])
+
+    def test_failure_goes_to_ops(self):
+        self.world.down = {"community-api.coinmetrics.io"}
+        sent = self.send()
+        self.assertIn("생성 실패", sent["text"])
+        self.assertIs(sent["disable_notification"], False)
+
+    def test_regime_days(self):
+        self.assertEqual(monthly_report.regime_days([100.0 + i for i in range(130)] + [50.0] * 5), 5)
 
 
 if __name__ == "__main__":

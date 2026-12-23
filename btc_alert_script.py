@@ -62,7 +62,7 @@ def positive(value):
         raise ValueError("양수가 아닌 값")
     return number
 
-# 종류별 (채팅 우선순위, 토픽). 평시 브리핑만 무음으로 보낸다
+# 종류별 (채팅 우선순위, 토픽). 비중 변경(ACTION)과 장애(OPS)만 알림음을 켜고 BRIEFING은 무음으로 보낸다
 ROUTES = {
     "ACTION": (("TELEGRAM_ACTION_CHAT_ID", "TELEGRAM_CHAT_ID"), "TELEGRAM_ACTION_THREAD_ID"),
     "BRIEFING": (("TELEGRAM_CHAT_ID",), "TELEGRAM_BRIEFING_THREAD_ID"),
@@ -119,7 +119,8 @@ MVRV_CHEAP_EXIT = 1.1 # 30% 보유 중에는 이 값 이상이 되어야 0%로 �
 
 def load_state():
     default_state = {
-        "last_sent_utc_date": None,   # 브리핑을 보낸 확정 일봉의 UTC 일자
+        "last_checked_utc_date": None,   # 하루 점검을 마친 확정 일봉의 UTC 일자 (중복 실행 차단 기준)
+        "last_sent_utc_date": None,      # 메시지를 보낸 확정 일봉의 UTC 일자 (쿠폰 안내 중복 방지)
         "trend": None,
         "target": None,
         "last_market_cache": {"mvrv_ratio": None, "mvrv_date": None}
@@ -128,6 +129,8 @@ def load_state():
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
+                # 이전 버전은 점검한 날마다 발송했으므로, 점검일이 없으면 발송일로 대신한다
+                loaded.setdefault("last_checked_utc_date", loaded.get("last_sent_utc_date"))
                 for k, v in default_state.items():
                     if k not in loaded:
                         loaded[k] = v
@@ -154,8 +157,9 @@ def save_state(state):
 # =========================================================================
 MIN_DAILY = 130          # 120일선 계산에 요구하는 최소 확정 일봉 수
 PRICE_GAP_LIMIT = 1.0    # 시세 소스 간 마감 종가 괴리 경고 기준(%)
+PRICE_GAP_BADGE = "[시세 소스 괴리 주의]"
 MVRV_RETRY_WAIT = 15     # 온체인 미갱신 시 재확인 간격(초)
-MVRV_GATE = (13, 10)     # 이 KST 시각 전이면 미갱신 시 다음 실행을 기다린다
+MVRV_GATE = (13, 15)     # 이 KST 시각 전이면 미갱신 시 다음 실행을 기다린다
 
 def confirmed_closes(by_date, base_date):
     # 직전 마감일(T-1)부터 거꾸로 빠진 날이 없는 구간만 사용. 진행 중인 오늘 봉은 자연히 제외된다
@@ -197,7 +201,7 @@ def fetch_prices(base_date):
     if primary is None:
         return backup, ["[백업 시세 사용: Kraken]"]
     if backup and abs(primary["closes"][-1] / backup["closes"][-1] - 1) * 100 > PRICE_GAP_LIMIT:
-        return primary, ["[시세 소스 괴리 주의]"]
+        return primary, [PRICE_GAP_BADGE]
     return primary, []
 
 def fetch_krw_price():
@@ -233,19 +237,21 @@ def fetch_bgeometrics():
     return {date.fromisoformat(row["d"]): positive(row["mvrv"])}
 
 def fetch_mvrv(base_date, cache, force):
-    # 반환: value/date/source/confirmed(T-1 여부)/failed(두 소스 모두 오류). 다음 실행을 기다려야 하면 None
+    # 반환: value/date/source/confirmed(T-1 여부). 다음 실행을 기다려야 하면 None
     for i in range(3):
         if i:
             time.sleep(MVRV_RETRY_WAIT)
         primary = attempt("CoinMetrics", fetch_coinmetrics, "CapMVRVCur,PriceUSD", base_date)
         if primary and base_date in primary:
-            return {"value": primary[base_date], "date": base_date, "source": "CoinMetrics", "confirmed": True, "failed": False}
+            return {"value": primary[base_date], "date": base_date, "source": "CoinMetrics", "confirmed": True}
     kst = now_utc().astimezone(KST)
     if not force and (kst.hour, kst.minute) < MVRV_GATE:
         return None
     backup = attempt("BGeometrics", fetch_bgeometrics)
     if backup and base_date in backup:
-        return {"value": backup[base_date], "date": base_date, "source": "BGeometrics", "confirmed": True, "failed": False}
+        return {"value": backup[base_date], "date": base_date, "source": "BGeometrics", "confirmed": True}
+    if primary is None and backup is None:
+        raise BotError("MVRV 1·2차 소스(CoinMetrics·BGeometrics) 모두 조회 실패")
 
     # 두 소스 모두 T-1이 없으면 직전 정상값 사용 (캐시보다 최근 일자를 CoinMetrics가 갖고 있으면 그 값)
     value, day = cache.get("mvrv_ratio"), cache.get("mvrv_date")
@@ -254,8 +260,8 @@ def fetch_mvrv(base_date, cache, force):
         day = max(primary)
         value = primary[day]
     if value is None:
-        raise BotError("MVRV 1·2차 소스와 저장된 직전 값이 모두 없음")
-    return {"value": value, "date": day, "source": "직전 정상값", "confirmed": False, "failed": primary is None and backup is None}
+        raise BotError("확정 MVRV와 저장된 직전 값이 모두 없음")
+    return {"value": value, "date": day, "source": "직전 정상값", "confirmed": False}
 
 
 # =========================================================================
@@ -287,7 +293,7 @@ def extend_log_header():
     write_atomic(SCAN_LOG_FILE, full + header[len(names):] + newline + rows)
 
 def log_scan(row):
-    # 확정 일봉 하루에 한 줄. 같은 일자를 다시 발송해도 비중이 바뀐 경우에만 추가한다
+    # 확정 일봉 하루에 한 줄. 같은 일자를 다시 점검해도 비중이 바뀐 경우에만 추가한다
     try:
         os.makedirs(os.path.dirname(SCAN_LOG_FILE), exist_ok=True)
         rows = load_scans()
@@ -302,7 +308,7 @@ def log_scan(row):
                 writer.writeheader()
             writer.writerow(row)
     except Exception as e:
-        print(f"스캔 기록 실패: {e}")
+        raise BotError(f"점검 기록(scans.csv) 저장 실패 ({type(e).__name__})") from e
 
 
 # =========================================================================
@@ -317,15 +323,6 @@ def realized_price_change(rows, realized_price, base_date):
             return f"{(realized_price / float(value) - 1) * 100:+.1f}%"
     return "누적 중"
 
-def regime_days(closes):
-    # 현재 추세가 이어진 확정 일봉 수와, 조회 구간 시작부터 같은 추세였는지 여부
-    trend, since = None, TREND_DAYS
-    for end in range(TREND_DAYS, len(closes) + 1):
-        current = decide_trend(closes[end - TREND_DAYS:end], trend)[0]
-        if current != trend:
-            trend, since = current, end
-    return len(closes) - since + 1, since == TREND_DAYS
-
 def coupon_reminder(today_kst):
     start = os.environ.get("BITHUMB_COUPON_START_DATE", "").strip()
     if not start:
@@ -335,8 +332,8 @@ def coupon_reminder(today_kst):
     except ValueError:
         print("BITHUMB_COUPON_START_DATE 형식 오류 (YYYY-MM-DD)")
         return None
-    # 시작일이 1일차, 30일차가 만료일
-    if elapsed >= 0 and elapsed % 30 + 1 >= 28:
+    # 시작일이 1일차, 30일차가 만료일. 만료 2일 전과 당일에만 알린다
+    if elapsed >= 0 and elapsed % 30 + 1 in (28, 30):
         return "🎟 빗썸 0.04% 수수료 쿠폰 만료 임박 — 갱신 확인"
     return None
 
@@ -386,23 +383,6 @@ def threshold_lines(target, ma, realized_price):
         lines.append(f"• 0% 축소선: MVRV {MVRV_CHEAP_EXIT} 이상 (현 환산 {usd(realized_price * MVRV_CHEAP_EXIT)} · 동적 변동)")
     else:
         lines.append(f"• 30% 매수선: MVRV {MVRV_CHEAP} 미만 (현 환산 {usd(realized_price * MVRV_CHEAP)} · 동적 변동)")
-    return lines
-
-def monthly_lines(rows, closes, trend, target, today_kst):
-    last_month = (today_kst.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    changes = sum(
-        1 for prev, cur in zip(rows, rows[1:])
-        if prev["target"] and cur["target"] and prev["target"] != cur["target"] and cur["utc"][:7] == last_month
-    )
-    days, is_capped = regime_days(closes)
-    lines = [
-        "", f"<b>월간 요약 ({last_month})</b>",
-        f"• 지난달 비중 변경: {changes}회",
-        f"• 현재 레짐: {'상승' if trend == 'UP' else '하락'} 추세 {days}일{' 이상' if is_capped else '째'} 유지",
-        "• 규칙 동결 원칙 유지: 매매 규칙은 바뀌지 않았습니다"
-    ]
-    if target < 100:
-        lines.append(f"• 대기 현금 {100 - target}%의 원화 예치금 이용료·CMA·MMF 이자 운용 상태를 점검하세요")
     return lines
 
 def build_message(view):
@@ -467,13 +447,9 @@ def build_message(view):
         f"• 온체인 소스: {esc(mvrv['source'])}",
         f"• 대기 현금 비중: {100 - target}%"
     ]
-    if kst.day == 1:
-        fold += monthly_lines(view["rows"], price["closes"], view["trend"], target, kst.date())
     lines += ["", "<blockquote expandable>" + "\n".join(fold) + "</blockquote>"]
-
-    reminder = coupon_reminder(kst.date())
-    if reminder:
-        lines.append(reminder)
+    if view["reminder"]:
+        lines.append(view["reminder"])
     return "\n".join(lines)
 
 
@@ -485,11 +461,15 @@ def run(force=False, dry_run=False):
     base_date = now.date() - timedelta(days=1)   # 직전 마감 UTC 일자 (T-1)
     print(f"[{now:%Y-%m-%d %H:%M:%S} UTC] 일봉 자산배분 점검 시작 (확정 일봉 {base_date})")
     state = load_state()
+    is_checked = state["last_checked_utc_date"] == str(base_date)
+    if is_checked and not (force or dry_run):
+        print(f"{base_date} 점검은 이미 마쳤으므로 종료합니다")
+        return
 
     price, badges = fetch_prices(base_date)
     mvrv = fetch_mvrv(base_date, state["last_market_cache"], force or dry_run)
     if mvrv is None:
-        print(f"온체인 {base_date} 미갱신: 브리핑을 보내지 않고 다음 실행을 기다립니다")
+        print(f"온체인 {base_date} 미갱신: 발송과 기록 없이 다음 실행을 기다립니다")
         return
     if not mvrv["confirmed"]:
         badges.insert(0, f"[온체인 데이터 지연 · 기준일 {mvrv['date'] or '미상'}]")
@@ -500,55 +480,59 @@ def run(force=False, dry_run=False):
     prev_target = state["target"]
     target = decide_target(trend, mvrv["value"], prev_target)
     is_changed = target != prev_target
-    if not (force or dry_run or is_changed) and state["last_sent_utc_date"] == str(base_date):
-        print(f"{base_date} 브리핑은 이미 발송했고 목표 비중({target}%) 변화도 없어 종료합니다")
-        return
 
     krw, usdkrw = fetch_krw_price(), fetch_usdkrw()
     kimchi = (krw[1] / (price["live"] * usdkrw) - 1.0) * 100 if krw and usdkrw else None
-    mvrv_ff = None
-    if mvrv["source"] == "CoinMetrics":
-        mvrv_ff = (attempt("CoinMetrics Free Float", fetch_coinmetrics, "CapMVRVFF", base_date) or {}).get(base_date)
     # MVRV와 같은 일자의 종가로 역산. 기준일이 일봉 범위 밖이거나 미상이면 최근 종가 사용
     age = (base_date - mvrv["date"]).days if mvrv["date"] else 0
     realized_price = price["closes"][-1 - age if age < len(price["closes"]) else -1] / mvrv["value"]
-    rows = load_scans()
 
+    # 보낼 이유가 있을 때만 메시지를 만든다. 평시에는 text가 None이라 텔레그램을 호출하지 않는다
+    has_data_issue = not mvrv["confirmed"] or PRICE_GAP_BADGE in badges
+    reminder = coupon_reminder(now.astimezone(KST).date())
     kind = "ACTION" if is_changed else "BRIEFING"
-    text = build_message({
-        "now": now_utc(), "base_date": base_date, "badges": badges, "price": price, "mvrv": mvrv, "mvrv_ff": mvrv_ff,
-        "trend": trend, "ma": ma, "target": target, "prev_target": prev_target, "krw": krw, "kimchi": kimchi,
-        "realized_price": realized_price, "rp_change": realized_price_change(rows, realized_price, base_date), "rows": rows
-    })
+    # 같은 날 먼저 보낸 수동 확인 메시지에 쿠폰 안내가 붙어 있었다면 따로 또 보내지 않는다
+    text = reminder if state["last_sent_utc_date"] != str(base_date) else None
+    is_exception = is_changed or has_data_issue or bool(text)
+    if is_changed or has_data_issue or force or dry_run:
+        mvrv_ff = None
+        if mvrv["source"] == "CoinMetrics":
+            mvrv_ff = (attempt("CoinMetrics Free Float", fetch_coinmetrics, "CapMVRVFF", base_date) or {}).get(base_date)
+        text = build_message({
+            "now": now_utc(), "base_date": base_date, "badges": badges, "price": price, "mvrv": mvrv, "mvrv_ff": mvrv_ff,
+            "ma": ma, "target": target, "prev_target": prev_target, "krw": krw, "kimchi": kimchi, "reminder": reminder,
+            "realized_price": realized_price, "rp_change": realized_price_change(load_scans(), realized_price, base_date)
+        })
     if dry_run:
-        print(f"--- 드라이런: {kind}, 알림음 {'켬' if is_changed else '끔'}, {len(text)}자 (발송·저장 없음) ---\n{text}")
+        actual = "발송 대상" if is_exception else "평시라 실제로는 발송하지 않음"
+        print(f"--- 드라이런: {actual}, {kind}, 알림음 {'켬' if is_changed else '끔'}, {len(text)}자 (발송·저장 없음) ---\n{text}")
         return
 
-    if not send_telegram_message(text, kind):
-        raise BotError(f"텔레그램 {kind} 메시지 전송 실패")
+    if text:
+        if not send_telegram_message(text, kind):
+            raise BotError(f"텔레그램 {kind} 메시지 전송 실패")
+        state["last_sent_utc_date"] = str(base_date)
 
     state["trend"], state["target"] = trend, target
     state["last_market_cache"] = {"mvrv_ratio": mvrv["value"], "mvrv_date": str(mvrv["date"]) if mvrv["date"] else None}
-    # 지연 데이터로 보낸 수동 테스트가 그날의 정규 브리핑을 막지 않게 한다
-    if mvrv["confirmed"] or not force:
-        state["last_sent_utc_date"] = str(base_date)
+    # 하루 점검은 한 번만 완료 처리한다. 지연 데이터로 수동 확인한 경우에는 그날의 정규 점검을 남겨 둔다
+    completes_check = not is_checked and (mvrv["confirmed"] or not force)
+    if completes_check:
+        failed = [name for name, ok in (("fx", usdkrw), ("krw", krw), ("mvrv", mvrv["confirmed"])) if not ok]
+        log_scan({
+            "utc": f"{now:%Y-%m-%d %H:%M:%S}", "price": price["live"], "close_1d": price["closes"][-1], "ma": round(ma, 2),
+            "trend": trend, "target": target, "failed": "|".join(failed), "date_utc": str(base_date),
+            # 확정되지 않은 값은 기록하지 않고 빈칸으로 남긴다
+            "mvrv": mvrv["value"] if mvrv["confirmed"] else "",
+            "realized_price": round(realized_price, 2) if mvrv["confirmed"] else "",
+            "kimchi_premium": "" if kimchi is None else round(kimchi, 3),
+            "price_source": price["source"],
+            "mvrv_source": mvrv["source"] if mvrv["confirmed"] else f"{mvrv['source']} {mvrv['date'] or '미상'}"
+        })
+        state["last_checked_utc_date"] = str(base_date)
     save_state(state)
-    failed = [name for name, ok in (("fx", usdkrw), ("krw", krw), ("mvrv", mvrv["confirmed"])) if not ok]
-    log_scan({
-        "utc": f"{now:%Y-%m-%d %H:%M:%S}", "price": price["live"], "close_1d": price["closes"][-1], "ma": round(ma, 2),
-        "trend": trend, "target": target, "failed": "|".join(failed), "date_utc": str(base_date),
-        # 확정되지 않은 값은 기록하지 않고 빈칸으로 남긴다
-        "mvrv": mvrv["value"] if mvrv["confirmed"] else "",
-        "realized_price": round(realized_price, 2) if mvrv["confirmed"] else "",
-        "kimchi_premium": "" if kimchi is None else round(kimchi, 3),
-        "price_source": price["source"],
-        "mvrv_source": mvrv["source"] if mvrv["confirmed"] else f"{mvrv['source']} {mvrv['date'] or '미상'}"
-    })
-    print(f"{kind} 발송 완료 (비중: {prev_target} -> {target}, 추세: {trend})")
-
-    if mvrv["failed"]:
-        notify_failure("MVRV 1·2차 소스(CoinMetrics·BGeometrics) 모두 조회 실패. 브리핑은 직전 정상값으로 보냈습니다")
-    else:
+    print(f"처리 완료 (비중: {prev_target} -> {target}, 추세: {trend}, 텔레그램: {kind if text else '미발송'})")
+    if completes_check:
         ping_healthcheck()
 
 def main():

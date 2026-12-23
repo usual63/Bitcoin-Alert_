@@ -1,11 +1,11 @@
 name: Bitcoin Quant Bot
 
 on:
-  # 주 실행 경로: 외부 스케줄러(cron-job.org)가 매일 호출합니다
+  # 주 실행 경로: 외부 스케줄러(cron-job.org)가 매일 KST 13:20에 한 번 호출합니다
   workflow_dispatch:
     inputs:
       force_send:
-        description: '이미 보낸 날이어도 다시 발송 (수동 테스트용)'
+        description: '현재 상태를 텔레그램으로 받기 (평시에도 무음으로 발송)'
         type: boolean
         default: false
   schedule:
