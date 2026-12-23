@@ -1,10 +1,20 @@
 name: Bitcoin Quant Bot
 
 on:
-  schedule:
-    # 글로벌 트래픽 병목을 피해 매시 7분, 37분에 몰래 구동합니다 (30분 주기)
-    - cron: '7,37 * * * *'
+  # 주 실행 경로: 외부 스케줄러(cron-job.org)가 매일 호출합니다
   workflow_dispatch:
+    inputs:
+      force_send:
+        description: '이미 보낸 날이어도 다시 발송 (수동 테스트용)'
+        type: boolean
+        default: false
+  schedule:
+    # 외부 스케줄러가 멈췄을 때를 위한 하루 1회 백업 (KST 13:25)
+    - cron: '25 4 * * *'
+
+# 실행이 겹치면 순서대로 처리해 중복 발송을 막습니다
+concurrency:
+  group: bitcoin-quant-bot
 
 jobs:
   build:
@@ -16,6 +26,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v3
+        with:
+          # 대기했다가 실행될 때도 직전 실행이 저장한 최신 상태를 읽도록 브랜치 끝을 받습니다
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v4
@@ -32,6 +45,15 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FORCE_SEND: ${{ inputs.force_send }}
+          # 아래는 선택 항목입니다. 등록하지 않으면 빈 값이 전달되고 해당 기능만 건너뜁니다
+          HEALTHCHECKS_PING_URL: ${{ secrets.HEALTHCHECKS_PING_URL }}
+          TELEGRAM_ACTION_CHAT_ID: ${{ secrets.TELEGRAM_ACTION_CHAT_ID }}
+          TELEGRAM_OPS_CHAT_ID: ${{ secrets.TELEGRAM_OPS_CHAT_ID }}
+          TELEGRAM_ACTION_THREAD_ID: ${{ secrets.TELEGRAM_ACTION_THREAD_ID }}
+          TELEGRAM_BRIEFING_THREAD_ID: ${{ secrets.TELEGRAM_BRIEFING_THREAD_ID }}
+          TELEGRAM_OPS_THREAD_ID: ${{ secrets.TELEGRAM_OPS_THREAD_ID }}
+          BITHUMB_COUPON_START_DATE: ${{ secrets.BITHUMB_COUPON_START_DATE }}
 
       - name: Save Bot Memory (Auto Commit)
         run: |
