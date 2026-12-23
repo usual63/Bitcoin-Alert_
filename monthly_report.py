@@ -1,18 +1,10 @@
-"""월간 신호 성적표: 데이터 품질, 신호 결과, 규칙 재검증.
-
-규칙은 자동으로 바꾸지 않는다. 더 나은 후보가 있으면 텔레그램으로 제안만 한다.
-"""
-import csv
-import requests
+"""월간 신호 성적표: 데이터 품질, 신호 결과, 규칙 성과. 매매 규칙은 동결되어 있다."""
 from datetime import datetime, timedelta
 
-from btc_alert_script import SCAN_LOG_FILE, TREND_BAND, TREND_DAYS, decide_target, send_telegram_message
+from btc_alert_script import TREND_BAND, TREND_DAYS, decide_target, get_json, load_scans, send_telegram_message
 
 RULE_DATE = "2026-12-22"   # 현재 규칙을 정한 날. 이후 데이터만 '규칙을 만들 때 쓰지 않은 기간'으로 인정
-MIN_LIVE_DAYS = 365        # 이 기간이 지나기 전에는 규칙 변경을 제안하지 않음
 FEE = 0.001                # 비중 100% 변경당 매매 비용
-CANDIDATES = [(n, b) for n in (50, 75, 100, 120, 150, 200, 250) for b in (0.01, 0.02, 0.03, 0.05)]
-WARMUP = max(n for n, _ in CANDIDATES)   # 이동평균이 만들어지기 전에는 현금 대기라 후보마다 시작일이 다르므로, 이 일수 이후부터 비교
 
 
 def fetch_history():
@@ -21,9 +13,7 @@ def fetch_history():
     params = {"assets": "btc", "metrics": "PriceUSD,CapMVRVCur", "start_time": "2012-01-01", "frequency": "1d", "page_size": 10000}
     history = {}
     while url:
-        res = requests.get(url, params=params, timeout=60)
-        res.raise_for_status()
-        body = res.json()
+        body = get_json("CoinMetrics", url, params)
         for row in body["data"]:
             if row.get("PriceUSD") and row.get("CapMVRVCur"):
                 history[row["time"][:10]] = (float(row["PriceUSD"]), float(row["CapMVRVCur"]))
@@ -56,23 +46,13 @@ def simulate(closes, mvrvs, days, band):
 
 def summarize(returns):
     if not returns:
-        return {"total": 0.0, "mdd": 0.0, "sharpe": 0.0}
+        return {"total": 0.0, "mdd": 0.0}
     value, peak, mdd = 1.0, 1.0, 0.0
     for r in returns:
         value *= 1 + r
         peak = max(peak, value)
         mdd = min(mdd, value / peak - 1)
-    mean = sum(returns) / len(returns)
-    std = (sum((r - mean) ** 2 for r in returns) / len(returns)) ** 0.5
-    return {"total": (value - 1) * 100, "mdd": mdd * 100, "sharpe": mean / std * 365 ** 0.5 if std > 0 else 0.0}
-
-
-def load_scans():
-    try:
-        with open(SCAN_LOG_FILE, encoding="utf-8", newline="") as f:
-            return list(csv.DictReader(f))
-    except FileNotFoundError:
-        return []
+    return {"total": (value - 1) * 100, "mdd": mdd * 100}
 
 
 def quality_lines(scans, history, today):
@@ -86,13 +66,13 @@ def quality_lines(scans, history, today):
     for s in recent:
         for name in filter(None, s["failed"].split("|")):
             failures[name] = failures.get(name, 0) + 1
-    # 봇이 쓴 일봉 종가(MEXC)를 다른 출처(CoinMetrics)의 전일 종가와 대조
+    # 봇이 쓴 일봉 종가를 다른 출처(CoinMetrics)의 전일 종가와 대조
     diffs = []
     for s, t in zip(recent, times):
         ref = history.get((t - timedelta(days=1)).strftime("%Y-%m-%d"))
         if s["close_1d"] and ref:
             diffs.append(abs(float(s["close_1d"]) / ref[0] - 1) * 100)
-    lines = [f"- 실행 {len(recent)}회, 최장 공백 {max(gaps, default=0):.1f}시간"]
+    lines = [f"- 브리핑 기록 {len(recent)}건, 최장 공백 {max(gaps, default=0):.1f}시간"]
     lines.append("- 수집 실패: " + (", ".join(f"{k} {v}회" for k, v in sorted(failures.items())) or "없음"))
     if diffs:
         lines.append(f"- 출처 간 종가 차이: 최대 {max(diffs):.2f}%" + (" ⚠️ 확인 필요" if max(diffs) > 2 else ""))
@@ -107,10 +87,6 @@ def signal_events(scans):
         if prev["target"] and cur["target"] and prev["target"] != cur["target"]:
             is_buy = int(cur["target"]) > int(prev["target"])
             events.append(("비중 확대" if is_buy else "비중 축소", 1 if is_buy else -1, day, price))
-        if prev["scenario"] == "A" and cur["scenario"] == "B":
-            events.append(("급락 경보(투매 금지)", 1, day, price))
-        if int(prev["c_level"]) < 2 <= int(cur["c_level"]):
-            events.append(("단기 반등(참고)", 1, day, price))
     return events
 
 
@@ -133,28 +109,6 @@ def scorecard_lines(events, history):
     return lines or ["- 아직 기록된 신호 없음"]
 
 
-def proposal_line(dates, closes, mvrvs):
-    split = next((i for i, d in enumerate(dates) if d > RULE_DATE), len(dates))
-    live_days = len(dates) - split
-    if live_days < MIN_LIVE_DAYS:
-        return f"- 실전 {live_days}일째: {MIN_LIVE_DAYS}일이 쌓인 뒤부터 변경을 제안합니다"
-    current = simulate(closes, mvrvs, TREND_DAYS, TREND_BAND)
-    base_past, base_live = summarize(current[WARMUP:split]), summarize(current[split:])
-    best = None
-    for days, band in CANDIDATES:
-        returns = simulate(closes, mvrvs, days, band)
-        past, live = summarize(returns[WARMUP:split]), summarize(returns[split:])
-        # 과거와 실전 기간 모두에서 위험 대비 수익이 뚜렷하게 낫고 낙폭이 더 크지 않아야 제안
-        if (past["sharpe"] > base_past["sharpe"] + 0.1 and live["sharpe"] > base_live["sharpe"] + 0.1
-                and past["mdd"] >= base_past["mdd"] and live["mdd"] >= base_live["mdd"]):
-            if best is None or live["sharpe"] > best[2]["sharpe"]:
-                best = (days, band, live)
-    if best is None:
-        return "- 현재 규칙보다 뚜렷하게 나은 후보가 없어 유지를 권합니다"
-    return (f"- 💡 후보: {best[0]}일선 ±{best[1] * 100:.0f}% (실전 {best[2]['total']:+.1f}%, 현재 {base_live['total']:+.1f}%). "
-            "적용하려면 btc_alert_script.py의 TREND_DAYS와 TREND_BAND를 직접 변경하십시오")
-
-
 def build_report(history, scans, today):
     dates = sorted(history)
     closes = [history[d][0] for d in dates]
@@ -173,18 +127,19 @@ def build_report(history, scans, today):
     lines += ["", "<b>규칙 성과</b>", compare("최근 30일", -30), compare("최근 1년", -365)]
     if split < len(dates):
         lines.append(compare(f"규칙 확정({RULE_DATE}) 이후", split))
-    lines += ["", "<b>규칙 개선 제안</b>", proposal_line(dates, closes, mvrvs)]
     return "\n".join(lines)
 
 
 def main():
+    kind = "BRIEFING"
     try:
         report = build_report(fetch_history(), load_scans(), datetime.utcnow())
     except Exception as e:
         print(f"월간 성적표 생성 실패: {type(e).__name__}: {e}")
         report = f"🚨 월간 성적표 생성 실패 ({type(e).__name__})"
+        kind = "OPS"
     print(report)
-    if not send_telegram_message(report):
+    if not send_telegram_message(report, kind):
         raise SystemExit("텔레그램 전송 실패")
 
 
