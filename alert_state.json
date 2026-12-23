@@ -1,71 +1,17 @@
 {
-  "last_daily_date": "2026-12-23",
   "last_score": 0,
-  "last_scenario": "A",
-  "last_error_date": "2026-09-21",
   "last_dca_stage": "Hold & Wait",
   "daily_open_price": 78268.5,
   "daily_open_oi": 0.0,
   "last_c_state": "False_False_False",
   "last_c_level": 0,
   "last_oi": 440101569.0,
-  "is_initialized": true,
-  "oi_history": [
-    {
-      "ts": 1797926022.44411,
-      "oi": 875023297.0
-    },
-    {
-      "ts": 1797949390.230022,
-      "oi": 889764982.0,
-      "price": 45303.2
-    },
-    {
-      "ts": 1797949834.307717,
-      "oi": 888364087.0,
-      "price": 45426.4
-    },
-    {
-      "ts": 1797950991.736075,
-      "oi": 889680090.0,
-      "price": 45394.5
-    },
-    {
-      "ts": 1797952053.076905,
-      "oi": 890278297.0,
-      "price": 45512.0
-    },
-    {
-      "ts": 1797954303.837332,
-      "oi": 889826850.0,
-      "price": 45569.0
-    },
-    {
-      "ts": 1797974549.023821,
-      "oi": 886334407.0,
-      "price": 47447.5
-    },
-    {
-      "ts": 1797978689.430533,
-      "oi": 881782207.0,
-      "price": 48621.5
-    },
-    {
-      "ts": 1797979104.724943,
-      "oi": 880488532.0,
-      "price": 48438.4
-    },
-    {
-      "ts": 1797989980.627762,
-      "oi": 872241675.0,
-      "price": 47169.5
-    }
-  ],
   "last_market_cache": {
     "mvrv_ratio": 0.9051482923901033,
-    "sopr_proxy": 0.9804700232395859,
-    "fear_greed_index": 10
+    "mvrv_date": "2026-12-21"
   },
   "trend": "DOWN",
-  "target": 30
+  "target": 30,
+  "last_checked_utc_date": null,
+  "last_sent_utc_date": "2026-12-22"
 }
