@@ -9,8 +9,8 @@ on:
         type: boolean
         default: false
   schedule:
-    # 외부 스케줄러가 멈췄을 때를 위한 하루 1회 백업 (KST 10:25)
-    - cron: '25 1 * * *'
+    # 외부 스케줄러가 멈췄을 때를 위한 하루 1회 백업 (KST 13:25)
+    - cron: '25 4 * * *'
 
 # 실행이 겹치면 순서대로 처리해 중복 발송을 막습니다
 concurrency:

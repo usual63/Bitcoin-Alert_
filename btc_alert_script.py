@@ -155,7 +155,7 @@ def save_state(state):
 MIN_DAILY = 130          # 120일선 계산에 요구하는 최소 확정 일봉 수
 PRICE_GAP_LIMIT = 1.0    # 시세 소스 간 마감 종가 괴리 경고 기준(%)
 MVRV_RETRY_WAIT = 15     # 온체인 미갱신 시 재확인 간격(초)
-MVRV_GATE = (10, 10)     # 이 KST 시각 전이면 미갱신 시 다음 실행을 기다린다
+MVRV_GATE = (13, 10)     # 이 KST 시각 전이면 미갱신 시 다음 실행을 기다린다
 
 def confirmed_closes(by_date, base_date):
     # 직전 마감일(T-1)부터 거꾸로 빠진 날이 없는 구간만 사용. 진행 중인 오늘 봉은 자연히 제외된다

@@ -38,7 +38,7 @@ class Response:
 class World:
     """requests.request 대역. down에 든 호스트는 연결 오류를 낸다"""
     def __init__(self):
-        self.now = datetime(2026, 12, 23, 1, 20, tzinfo=timezone.utc)   # KST 10:20
+        self.now = datetime(2026, 12, 23, 4, 20, tzinfo=timezone.utc)   # KST 13:20
         self.closes = closes_ending_at(45023.0)
         self.kraken_scale = 1.0
         self.live = 48438.0
@@ -226,7 +226,7 @@ class DateGate(BotTest):
         self.world.mvrv = {T1 - timedelta(days=1): 0.93}
 
     def test_waits_before_gate(self):
-        self.world.now = datetime(2026, 12, 23, 1, 9, tzinfo=timezone.utc)   # KST 10:09
+        self.world.now = datetime(2026, 12, 23, 4, 9, tzinfo=timezone.utc)   # KST 13:09
         before = self.state()
         code, _ = self.execute()
         self.assertEqual((code, self.world.sent, self.world.pings), (0, [], []))
@@ -235,7 +235,7 @@ class DateGate(BotTest):
         self.assertNotIn("bitcoin-data.com", [h for h, _ in self.world.calls])
 
     def test_bgeometrics_after_gate(self):
-        self.world.now = datetime(2026, 12, 23, 1, 10, tzinfo=timezone.utc)  # KST 10:10
+        self.world.now = datetime(2026, 12, 23, 4, 10, tzinfo=timezone.utc)  # KST 13:10
         self.execute()
         text = self.world.sent[0]["text"]
         self.assertIn("• 온체인 소스: BGeometrics", text)
@@ -269,12 +269,12 @@ class DateGate(BotTest):
         self.assertIn("[OPS]", self.world.sent[0]["text"])
 
     def test_forced_early_test_does_not_consume_daily_slot(self):
-        self.world.now = datetime(2026, 12, 23, 0, 30, tzinfo=timezone.utc)
+        self.world.now = datetime(2026, 12, 23, 3, 30, tzinfo=timezone.utc)   # KST 12:30
         self.world.bg = {"d": "2026-12-21", "mvrv": "0.93"}
         self.env["FORCE_SEND"] = "true"
         self.execute()
         self.env["FORCE_SEND"] = ""
-        self.world.now = datetime(2026, 12, 23, 1, 20, tzinfo=timezone.utc)
+        self.world.now = datetime(2026, 12, 23, 4, 20, tzinfo=timezone.utc)
         self.world.mvrv = {T1: 0.905}
         self.execute()
         self.assertEqual(len(self.world.sent), 2)
@@ -408,7 +408,7 @@ class Message(BotTest):
         self.execute()
         self.assertNotIn("월간 요약", self.world.sent[0]["text"])
         self.assertIn("(30일 변화율 누적 중)", self.world.sent[0]["text"])
-        self.world.now = datetime(2027, 1, 1, 1, 20, tzinfo=timezone.utc)
+        self.world.now = datetime(2027, 1, 1, 4, 20, tzinfo=timezone.utc)
         with mock.patch(__name__ + ".T1", date(2026, 12, 31)):
             self.world.mvrv = {date(2026, 12, 31): 0.905}
             self.execute()
