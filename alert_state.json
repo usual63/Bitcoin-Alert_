@@ -7,13 +7,15 @@
   "last_c_level": 0,
   "last_oi": 440101569.0,
   "last_market_cache": {
-    "mvrv_ratio": 0.9952852310025226,
-    "mvrv_date": "2026-12-24"
+    "mvrv_ratio": 1.0090929776800275,
+    "mvrv_date": "2026-12-25"
   },
   "trend": "DOWN",
   "target": 30,
-  "last_checked_utc_date": "2026-12-24",
-  "sent": [],
+  "last_checked_utc_date": "2026-12-25",
+  "sent": [
+    "2026-12-25 summary"
+  ],
   "trend_since": "2026-11-12",
-  "signal_date": "2026-12-24"
+  "signal_date": "2026-12-25"
 }
