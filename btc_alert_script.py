@@ -87,7 +87,12 @@ def send_telegram_message(text, kind="BRIEFING"):
     elif thread_id:
         print(f"{thread_key} 값이 숫자가 아니어서 무시합니다")
     res = http_request("텔레그램", "POST", f"https://api.telegram.org/bot{token}/sendMessage", json=payload)
-    return res is not None and res.status_code == 200
+    if res is None or res.status_code != 200:
+        return False
+    # 로그가 공개되므로 이름이나 번호 없이 받는 곳의 종류만 남긴다
+    chat_type = attempt("받는 곳 확인", lambda: res.json()["result"]["chat"]["type"])
+    print(f"텔레그램 발송 완료 (받는 곳: {chat_type}, 알림음: {'끔' if kind == 'BRIEFING' else '켬'})")
+    return True
 
 def ping_healthcheck(suffix=""):
     url = os.environ.get("HEALTHCHECKS_PING_URL", "").strip()
@@ -650,7 +655,7 @@ def run(check_only=False, dry_run=False):
             print(f"--- 드라이런 [{name}] 알림음 {'끔' if kind == 'BRIEFING' else '켬'}, {len(text)}자 (발송·저장 없음) ---\n{text}\n")
         return
     if check_only:
-        if not send_telegram_message(check_message(view, state)):
+        if not send_telegram_message(check_message(view, state), "OPS"):
             raise BotError("텔레그램 전송 실패")
         print("수동 점검 메시지 발송 완료 (기록과 매매 신호는 그대로)")
         return
