@@ -62,7 +62,7 @@ def positive(value):
         raise ValueError("양수가 아닌 값")
     return number
 
-# 종류별 (채팅 우선순위, 토픽). 비중 전환(ACTION)과 장애(OPS)만 알림음을 켜고 BRIEFING은 무음으로 보낸다
+# 종류별 (채팅 우선순위, 토픽). 비중 전환(ACTION)과 장애·수동 점검(OPS)만 알림음을 켜고 BRIEFING은 무음으로 보낸다
 ROUTES = {
     "ACTION": (("TELEGRAM_ACTION_CHAT_ID", "TELEGRAM_CHAT_ID"), "TELEGRAM_ACTION_THREAD_ID"),
     "BRIEFING": (("TELEGRAM_CHAT_ID",), "TELEGRAM_BRIEFING_THREAD_ID"),
@@ -374,7 +374,7 @@ def decide_target(trend, mvrv, prev_target):
 
 
 # =========================================================================
-# [6] 텔레그램 메시지 (비중 전환·장애는 알림음, 전환 근접·주간 요약·월간 성적표는 무음)
+# [6] 텔레그램 메시지 (비중 전환·장애·수동 점검은 알림음, 전환 근접·주간 요약·월간 성적표는 무음)
 # =========================================================================
 KIMCHI_WARN = 3.0        # 이 값(%) 초과면 분할 체결 권고
 NEAR_RANGE = 0.02        # 전환 가격까지 2% 이내면 근접 예고 (2014년 이후 전환의 58%를 전날 예고, 1년에 8번 정도)
@@ -646,11 +646,11 @@ def run(check_only=False, dry_run=False):
     messages = with_coupon(due_messages(view, state, row), coupon_reminder(view["now"].astimezone(KST).date()))
 
     if dry_run:
-        for name, kind, text in [*messages, ("수동 점검", "BRIEFING", check_message(view, state))]:
+        for name, kind, text in [*messages, ("수동 점검", "OPS", check_message(view, state))]:
             print(f"--- 드라이런 [{name}] 알림음 {'끔' if kind == 'BRIEFING' else '켬'}, {len(text)}자 (발송·저장 없음) ---\n{text}\n")
         return
     if check_only:
-        if not send_telegram_message(check_message(view, state)):
+        if not send_telegram_message(check_message(view, state), "OPS"):
             raise BotError("텔레그램 전송 실패")
         print("수동 점검 메시지 발송 완료 (기록과 매매 신호는 그대로)")
         return

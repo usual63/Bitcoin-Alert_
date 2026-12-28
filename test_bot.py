@@ -601,13 +601,13 @@ class Failure(BotTest):
 
 
 class ManualCheck(BotTest):
-    def test_changes_nothing_but_sends_silently(self):
+    def test_changes_nothing_and_rings(self):
         for prepare in (lambda: None, self.execute):   # 정규 점검 전과 후
             prepare()
             self.world.sent.clear(); self.world.pings.clear()
             before, rows = self.state(), self.rows()
             self.assertEqual(self.execute(force=True)[0], 0)
-            self.assertEqual(self.titles(), [("🔧 [수동 점검] BTC 시세 연결 결과", True)])
+            self.assertEqual(self.titles(), [("🔧 [수동 점검] BTC 시세 연결 결과", False)])
             self.assertIn("➔ 점검용 메시지입니다. 매매 신호가 아닙니다.", self.world.sent[0]["text"])
             self.assertEqual((self.state(), self.rows(), self.world.pings), (before, rows, []))
 
